@@ -471,9 +471,11 @@ func (p *PreparedTaskSubmission) submit(c *gin.Context, info *relaycommon.RelayI
 		if adjustedRatios := adaptor.AdjustBillingOnSubmit(info, parsed.TaskData); len(adjustedRatios) > 0 {
 			normalizedAdjustedRatios, ratioErr := normalizeTaskBillingRatios(info, adjustedRatios)
 			if ratioErr != nil {
-				return nil, ratioErr
-			}
-			if adjustedQuota, ok := recalcQuotaFromRatios(info, normalizedAdjustedRatios); ok {
+				if parsed.Immediate == nil || parsed.Immediate.Status != model.TaskStatusSuccess {
+					return nil, ratioErr
+				}
+				logger.LogWarn(c, common.LogText("invalid final task usage; retaining the authorized estimate"))
+			} else if adjustedQuota, ok := recalcQuotaFromRatios(info, normalizedAdjustedRatios); ok {
 				// 基于调整后的 ratios 重新计算 quota
 				finalQuota = adjustedQuota
 				info.PriceData.ReplaceOtherRatios(normalizedAdjustedRatios)

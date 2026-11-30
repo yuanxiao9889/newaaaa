@@ -42,9 +42,11 @@ import {
   LOG_TYPE_ALL_VALUE,
   LOG_TYPE_ENUM,
 } from '../constants'
+import type { UsageLog } from '../data/schema'
 import { shouldShowBillingSource } from '../lib/billing-source'
 import { useColumnsByCategory } from '../lib/columns'
 import { parseLogOther } from '../lib/format'
+import { groupRefundedTaskErrors } from '../lib/refunded-task-errors'
 import { fetchLogsByCategory } from '../lib/utils'
 import type { LogCategory } from '../types'
 import { CommonLogsFilterBar } from './common-logs-filter-bar'
@@ -191,7 +193,12 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
         throw createServerError(result, t('Failed to load logs'))
       }
 
-      return result.data || DEFAULT_LOGS_DATA
+      const page = result.data || DEFAULT_LOGS_DATA
+      if (logCategory !== 'common') return page
+      return {
+        ...page,
+        items: groupRefundedTaskErrors(page.items as UsageLog[]),
+      }
     },
     placeholderData: (previousData, previousQuery) => {
       if (

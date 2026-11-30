@@ -1,6 +1,7 @@
 package zhipu_4v
 
 import (
+	"errors"
 	"io"
 	"net/http"
 
@@ -51,7 +52,8 @@ type openAIImagePayload struct {
 }
 
 type openAIImageData struct {
-	B64Json string `json:"b64_json"`
+	B64Json string `json:"b64_json,omitempty"`
+	Url     string `json:"url,omitempty"`
 }
 
 func zhipu4vImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
@@ -85,7 +87,7 @@ func zhipu4vImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		if url == "" {
 			url = data.ImageUrl
 		}
-		if url == "" {
+		if url == "" && data.B64Json == "" && data.B64Image == "" {
 			logger.LogWarn(c, common.LogText("zhipu_image_missing_url"))
 			continue
 		}
@@ -99,23 +101,23 @@ func zhipu4vImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		default:
 			_, downloaded, err := service.GetImageFromUrl(url)
 			if err != nil {
-				logger.LogError(c, common.LogText("zhipu_image_get_b64_failed: %s", err.Error()))
-				continue
+				logger.LogWarn(c, common.LogText("image URL conversion failed; returning the upstream URL"))
 			}
 			b64 = downloaded
-		}
-
-		if b64 == "" {
-			logger.LogWarn(c, common.LogText("zhipu_image_empty_b64"))
-			continue
 		}
 
 		imageData := openAIImageData{
 			B64Json: b64,
 		}
+		if b64 == "" {
+			imageData.Url = url
+		}
 		payload.Data = append(payload.Data, imageData)
 	}
 
+	if len(payload.Data) == 0 {
+		return nil, types.NewError(errors.New("image generation failed: upstream returned no image result"), types.ErrorCodeEmptyResponse, types.ErrOptionWithSkipRetry())
+	}
 	jsonResp, err := common.Marshal(payload)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)

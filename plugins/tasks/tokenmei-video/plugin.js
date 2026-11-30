@@ -1,6 +1,9 @@
 // New API task plugin for explicitly bound TokenMei-compatible video channels.
 const AGGREGATE_MODEL = "全能视频2.5-301010-720-聚合";
-const MODELS = ["全能视频2.5-301010-sss", AGGREGATE_MODEL];
+const SECONDS_480 = "全能视频2.5-301010-480-s";
+const SECONDS_720 = "全能视频2.5-301010-720-s";
+const SECONDS_RESOLUTIONS = { [SECONDS_480]: "480p", [SECONDS_720]: "720p" };
+const MODELS = ["全能视频2.5-301010-sss", AGGREGATE_MODEL, SECONDS_480, SECONDS_720];
 const RESOLUTIONS = ["480p", "720p", "1080p"];
 const RATIOS = ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9", "adaptive"];
 const MEDIA = [
@@ -14,14 +17,17 @@ function usageSchema(resolutions) {
   };
 }
 export const meta = {
-  apiVersion: 1, key: "tokenmei-video", name: "TokenMei Video", version: "1.1.0",
+  apiVersion: 1, key: "tokenmei-video", name: "TokenMei Video", version: "1.3.0",
   author: { name: "OOpii" }, description: { zh: "通过 TokenMei 生成异步视频", en: "Asynchronous video generation via TokenMei" },
   website: "https://tokenmei.com/zh/docs/videos", baseUrl: "https://tokenmei.com",
   auth: "api_key", models: MODELS, protocols: ["openai_video"], fetchMode: "per_task",
   usageSchema: usageSchema(RESOLUTIONS),
   usageExamples: RESOLUTIONS.map(resolution => ({ label: resolution + " / 5s", facts: { seconds: 5, resolution } })),
   usageProfiles: [{
-    models: [AGGREGATE_MODEL], schema: usageSchema(["720p"]),
+    models: [SECONDS_480], schema: usageSchema(["480p"]),
+    examples: [{ label: "480p / 5s", facts: { seconds: 5, resolution: "480p" } }],
+  }, {
+    models: [AGGREGATE_MODEL, SECONDS_720], schema: usageSchema(["720p"]),
     examples: [{ label: "720p / 5s", facts: { seconds: 5, resolution: "720p" } }],
   }],
 };
@@ -35,8 +41,42 @@ function publicUrl(value) {
     && !/(?:^|\.)(?:localhost|local|internal)$/.test(host)
     && labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
 }
+// The shared per-second route accepts the same client aliases and role-tagged
+// references as its V6K peer. TokenMei expects separate media URL arrays.
+const SHARED_REFS = [
+  ["reference_images", "image", ["images", "image", "image_url", "image_urls", "reference_image_urls", "referenceImages", "reference_images", "imageUrls"]],
+  ["reference_videos", "video", ["videos", "video", "video_url", "video_urls", "reference_video_urls", "referenceVideos", "reference_videos", "videoUrls", "video_refs", "reference_video", "reference_video_url"]],
+  ["reference_audio", "audio", ["audios", "audio", "audio_url", "audio_urls", "reference_audio_urls", "referenceAudios", "reference_audios", "audioUrls"]],
+];
+function sharedSecondsRequest(req) {
+  const { content = [], omni_reference_task_type, ...fields } = req;
+  if (omni_reference_task_type !== undefined && omni_reference_task_type !== "reference") throw new Error("Only reference generation is supported");
+  if (!Array.isArray(content) || content.length > 50) throw new Error("Invalid reference content");
+  if (req.duration !== undefined && req.seconds !== undefined && String(req.duration) !== String(req.seconds)) throw new Error("Conflicting seconds/duration");
+  if (req.ratio !== undefined && req.aspect_ratio !== undefined && req.ratio !== req.aspect_ratio) throw new Error("Conflicting aspect ratios");
+  if ((req.ratio || req.aspect_ratio) === "adaptive") throw new Error("Unsupported aspect ratio");
+  const grouped = {};
+  for (const item of content) {
+    const kind = SHARED_REFS.find(([, type]) => item && item.type === type + "_url" && item.role === "reference_" + type);
+    if (!kind || !item[item.type] || typeof item[item.type].url !== "string") throw new Error("Invalid reference role or URL");
+    (grouped[kind[0]] ||= []).push(item[item.type].url);
+  }
+  for (const [key, , aliases] of SHARED_REFS) {
+    let urls = grouped[key];
+    for (const name of aliases) {
+      if (req[name] === undefined) continue;
+      const input = Array.isArray(req[name]) ? req[name] : [req[name]];
+      if (urls && (urls.length !== input.length || urls.some((url, i) => url !== input[i]))) throw new Error("Conflicting references for " + key);
+      urls = input;
+      delete fields[name];
+    }
+    if (urls) fields[key] = urls;
+  }
+  return fields;
+}
 function normalize(req, model) {
   if (!req || typeof req !== "object" || Array.isArray(req) || !MODELS.includes(model) || (req.model !== undefined && req.model !== model)) throw new Error("Unsupported video request or model");
+  if (SECONDS_RESOLUTIONS[model]) req = sharedSecondsRequest(req);
   const fields = ["model", "prompt", "duration", "seconds", "ratio", "aspect_ratio", "resolution", "generate_audio", "watermark", "seed", "camera_fixed", "n", "stream"];
   for (const [key, alias] of MEDIA) fields.push(key, alias);
   for (const key of Object.keys(req)) if (!fields.includes(key)) throw new Error("Unsupported video request field: " + key);
@@ -45,8 +85,9 @@ function normalize(req, model) {
   const value = req.duration !== undefined ? req.duration : req.seconds !== undefined ? req.seconds : 5;
   const duration = Number(value);
   if (!/^[0-9]+$/.test(String(value)) || !["number","string"].includes(typeof value) || !Number.isSafeInteger(duration) || duration < 5 || duration > 30) throw new Error("Duration must be 5 to 30 seconds");
-  const resolution = req.resolution === undefined ? "720p" : req.resolution;
-  if (model === AGGREGATE_MODEL && resolution !== "720p") throw new Error("Resolution must be 720p");
+  const fixedResolution = model === AGGREGATE_MODEL ? "720p" : SECONDS_RESOLUTIONS[model];
+  const resolution = req.resolution === undefined ? (fixedResolution || "720p") : req.resolution;
+  if (fixedResolution && resolution !== fixedResolution) throw new Error("Resolution must be " + fixedResolution);
   const ratio = req.ratio !== undefined ? req.ratio : req.aspect_ratio !== undefined ? req.aspect_ratio : "16:9";
   if (!RESOLUTIONS.includes(resolution) || !RATIOS.includes(ratio)) throw new Error("Unsupported resolution or aspect ratio");
   const body = { model, prompt: req.prompt, duration, ratio, resolution };

@@ -149,7 +149,9 @@ export function CommonLogMobileCard<TData>(props: {
         {fields.time.visible && (
           <div className='flex min-w-0 flex-col items-start justify-between gap-1'>
             <StatusBadge
-              label={t(config.label)}
+              label={
+                log.taskRefund ? t('Failed · fully refunded') : t(config.label)
+              }
               variant={config.color as StatusVariant}
               copyable={false}
               showDot

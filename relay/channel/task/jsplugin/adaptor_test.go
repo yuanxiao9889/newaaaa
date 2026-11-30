@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"math"
 	"mime"
@@ -2425,18 +2427,22 @@ func TestTaskSubmitReplyLimitFollowsRetainResult(t *testing.T) {
 	}
 }
 
-func TestImageSubmitCompactsLargeReplyBeforePersistence(t *testing.T) {
+func TestImageSubmitLargeReplyLimits(t *testing.T) {
 	for _, tc := range []struct {
-		name, protocol string
-		compact        bool
-		wantError      string
+		name, protocol   string
+		compact, pending bool
+		wantError        string
 	}{
-		{"image URL with redundant Base64", pluginruntime.ProtocolOpenAIImage, true, ""},
-		{"image task data still bounded", pluginruntime.ProtocolOpenAIImage, false, "task data exceeds size limit"},
-		{"other protocols still bounded", "openai_video", true, "task submit response exceeds size limit"},
+		{"image URL with redundant Base64", pluginruntime.ProtocolOpenAIImage, true, false, ""},
+		{"immediate image returned inline", pluginruntime.ProtocolOpenAIImage, false, false, ""},
+		{"pending image task data still bounded", pluginruntime.ProtocolOpenAIImage, false, true, "task data exceeds size limit"},
+		{"other protocols still bounded", "openai_video", true, false, "task submit response exceeds size limit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := documentStreamPlugin
+			if tc.pending {
+				source = strings.Replace(source, `immediate:{status:"SUCCESS"},`, "", 1)
+			}
 			if tc.compact {
 				source = strings.Replace(source, "taskData:response.body", `taskData:{url:response.body.url}`, 1)
 			}
@@ -2452,7 +2458,7 @@ func TestImageSubmitCompactsLargeReplyBeforePersistence(t *testing.T) {
 			require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
 			_, err = adaptor.BuildRequestBody(c, info)
 			require.NoError(t, err)
-			body := `{"url":"https://cdn.example/image.png","document":"` + strings.Repeat("x", maxTaskPluginPersistedJSONBytes+1024) + `"}`
+			body := `{"url":"https://cdn.example/image.png","b64_json":"` + strings.Repeat("A", maxTaskPluginPersistedJSONBytes+1024) + `"}`
 			parsed, taskErr := adaptor.ParseResponse(c, &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, info)
 			if tc.wantError != "" {
 				require.NotNil(t, taskErr)
@@ -2460,7 +2466,54 @@ func TestImageSubmitCompactsLargeReplyBeforePersistence(t *testing.T) {
 				return
 			}
 			require.Nil(t, taskErr)
-			assert.JSONEq(t, `{"url":"https://cdn.example/image.png"}`, string(parsed.TaskData))
+			if tc.compact {
+				assert.JSONEq(t, `{"url":"https://cdn.example/image.png"}`, string(parsed.TaskData))
+			} else {
+				assert.JSONEq(t, body, string(parsed.TaskData))
+			}
+		})
+	}
+}
+
+func TestKuaiaiInlineImageDelivery(t *testing.T) {
+	previous := constant.MaxFileDownloadMB
+	constant.MaxFileDownloadMB = 1
+	t.Cleanup(func() { constant.MaxFileDownloadMB = previous })
+	source, err := plugins.Source("kuaiai-image25")
+	require.NoError(t, err)
+	plugin, err := pluginruntime.CompilePlugin(source, pluginruntime.Options{})
+	require.NoError(t, err)
+	var imageBytes bytes.Buffer
+	encoder := png.Encoder{CompressionLevel: png.NoCompression}
+	require.NoError(t, encoder.Encode(&imageBytes, image.NewGray(image.Rect(0, 0, 1000, 1024))))
+	encoded := base64.StdEncoding.EncodeToString(imageBytes.Bytes())
+	require.Greater(t, len(encoded), maxTaskPluginPersistedJSONBytes)
+	body := `{"data":[{"b64_json":"` + encoded + `"}]}`
+	for _, operation := range []string{"generate", "edit"} {
+		t.Run(operation, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{OriginModelName: "all-image-2.5-sunburst-H", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "sunburst", ChannelBaseUrl: "https://provider.example"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "public-image"}}
+			adaptor := New(plugin)
+			adaptor.Init(info)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			path := "/v1/images/generations"
+			if operation == "edit" {
+				path = "/v1/images/edits"
+			}
+			c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+			c.Set(pluginruntime.ContextKeyPinnedEndpoint, pluginruntime.PinnedEndpoint{Plugin: plugin, Protocol: pluginruntime.ProtocolOpenAIImage})
+			c.Set("task_request", map[string]any{"operation": operation, "body": map[string]any{"kind": "json", "value": map[string]any{"n": 1}}})
+			require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+			_, err := adaptor.BuildRequestBody(c, info)
+			require.NoError(t, err)
+			result, taskErr := adaptor.ParseResponse(c, &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, info)
+			require.Nil(t, taskErr)
+			require.Equal(t, model.TaskStatusSuccess, result.Immediate.Status)
+			var data map[string]any
+			require.NoError(t, common.Unmarshal(result.TaskData, &data))
+			rendered, err := plugin.Engine.CallPathWithAdmissionTimeout(t.Context(), time.Second, "protocols", []string{pluginruntime.ProtocolOpenAIImage, "render"}, map[string]any{}, map[string]any{"data": data})
+			require.NoError(t, err)
+			assert.Equal(t, data, rendered)
+			assert.JSONEq(t, body, string(result.TaskData))
 		})
 	}
 }

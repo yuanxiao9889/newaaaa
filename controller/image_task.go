@@ -266,6 +266,13 @@ func serveImageTaskContentAtIndex(c *gin.Context, task *model.Task, index int) {
 	}
 	asset := assets[index]
 
+	if asset.DeferredDownload {
+		if err := service.MaterializeDeferredImage(task, asset); err != nil {
+			c.Header("Retry-After", "10")
+			imageTaskError(c, http.StatusServiceUnavailable, "image download temporarily unavailable")
+			return
+		}
+	}
 	file, err := os.Open(asset.LocalPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -284,6 +291,11 @@ func serveImageTaskContentAtIndex(c *gin.Context, task *model.Task, index int) {
 	}
 
 	mimeType := asset.MimeType
+	if asset.DeferredDownload {
+		var header [512]byte
+		n, _ := file.ReadAt(header[:], 0)
+		mimeType = http.DetectContentType(header[:n])
+	}
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}

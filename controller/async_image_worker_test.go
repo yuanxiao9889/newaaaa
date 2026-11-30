@@ -60,11 +60,13 @@ func TestAsyncImageMultipleResults(t *testing.T) {
 	constant.MaxFileDownloadMB = 10
 	t.Cleanup(func() { constant.MaxFileDownloadMB = oldDownloadLimit })
 	for _, tc := range []struct {
-		name                          string
-		count                         int
-		mixed, invalid, retryDownload bool
-		objectResult                  bool
+		name                              string
+		count                             int
+		mixed, invalid, retryDownload     bool
+		objectResult, deferred, redundant bool
 	}{
+		{name: "deferred_cdn_result", count: 1, deferred: true},
+		{name: "redundant_inline_result", count: 1, redundant: true},
 		{name: "four_urls", count: 4, retryDownload: true},
 		{name: "mixed_url_and_base64", count: 4, mixed: true},
 		{name: "partial_failure", count: 4, invalid: true},
@@ -107,6 +109,8 @@ func TestAsyncImageMultipleResults(t *testing.T) {
 				images[i] = encoded.Bytes()
 			}
 			var posts atomic.Int32
+			var cdnReady atomic.Bool
+			var cdnReads atomic.Int32
 			var secondDownloads atomic.Int32
 			var upstreamURL string
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +119,9 @@ func TestAsyncImageMultipleResults(t *testing.T) {
 					result := dto.ImageResponse{Created: 123}
 					for i := range images {
 						item := dto.ImageData{Url: upstreamURL + "/image/" + strconv.Itoa(i), RevisedPrompt: fmt.Sprintf("prompt %d", i)}
+						if tc.redundant {
+							item.B64Json = base64.StdEncoding.EncodeToString(images[i])
+						}
 						if tc.mixed && i%2 == 1 {
 							item.Url, item.B64Json = "", base64.StdEncoding.EncodeToString(images[i])
 						}
@@ -134,6 +141,11 @@ func TestAsyncImageMultipleResults(t *testing.T) {
 					_, _ = w.Write(body)
 					return
 				}
+				cdnReads.Add(1)
+				if tc.deferred && !cdnReady.Load() {
+					w.WriteHeader(503)
+					return
+				}
 				index, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/image/"))
 				if err != nil || index < 0 || index >= len(images) {
 					w.WriteHeader(404)
@@ -143,7 +155,10 @@ func TestAsyncImageMultipleResults(t *testing.T) {
 					w.WriteHeader(503)
 					return
 				}
-				w.Header().Set("Content-Type", "image/png")
+				w.Header().Set("Content-Type", "application/octet-stream")
+				if tc.deferred {
+					w.Header().Set("Content-Type", "text/plain")
+				}
 				if tc.invalid && index == 1 {
 					_, _ = w.Write([]byte("invalid image"))
 					return
@@ -236,7 +251,9 @@ func TestAsyncImageMultipleResults(t *testing.T) {
 				seen[item.Url] = true
 				assert.Equal(t, fmt.Sprintf("prompt %d", i), item.RevisedPrompt)
 				asset := restored.PrivateData.ImageAssets[i]
-				if tc.mixed && i%2 == 1 {
+				assert.Equal(t, tc.deferred, asset.DeferredDownload)
+				cdnReady.Store(true)
+				if tc.redundant || tc.mixed && i%2 == 1 {
 					assert.Empty(t, asset.SourceURL)
 				} else {
 					assert.Equal(t, upstreamURL+"/image/"+strconv.Itoa(i), asset.SourceURL)
@@ -275,6 +292,13 @@ func TestAsyncImageMultipleResults(t *testing.T) {
 			legacyURL, err := url.Parse(legacyResponse.URL)
 			require.NoError(t, err)
 			assert.True(t, service.VerifyAsyncImageToken(legacyURL.Query().Get("token"), &legacy))
+			if tc.redundant {
+				assert.Zero(t, cdnReads.Load())
+			}
+			if tc.deferred {
+				assert.EqualValues(t, 5, cdnReads.Load())
+				assert.EqualValues(t, 1, posts.Load())
+			}
 			if tc.retryDownload {
 				assert.EqualValues(t, 2, secondDownloads.Load())
 			}

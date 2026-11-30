@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"net/url"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -10,11 +11,7 @@ import (
 
 func ValidateOpenAIImageResponseForBilling(body []byte) error {
 	var payload struct {
-		Data  dto.ImageDataList `json:"data"`
-		Usage *struct {
-			OutputTokens     *int `json:"output_tokens"`
-			CompletionTokens int  `json:"completion_tokens"`
-		} `json:"usage"`
+		Data dto.ImageDataList `json:"data"`
 	}
 	if err := common.Unmarshal(body, &payload); err != nil {
 		return err
@@ -31,9 +28,20 @@ func ValidateOpenAIImageResponseForBilling(body []byte) error {
 		return errors.New("image generation failed: upstream returned no image result")
 	}
 
-	if usage := payload.Usage; usage != nil && usage.OutputTokens != nil && imageCompletionTokens(*usage.OutputTokens, usage.CompletionTokens) <= 0 {
-		return errors.New("image generation failed: upstream output_tokens is 0")
-	}
-
 	return nil
+}
+
+// GeminiImageFileURL recognizes completed fileData images that the Images
+// endpoint can deliver through the normal protected HTTP download path.
+func GeminiImageFileURL(part *dto.GeminiPart) string {
+	file := part.FileData
+	if file == nil || !strings.HasPrefix(strings.ToLower(file.MimeType), "image/") {
+		return ""
+	}
+	raw := strings.TrimSpace(file.FileUri)
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+		return ""
+	}
+	return raw
 }

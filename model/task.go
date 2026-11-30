@@ -119,11 +119,12 @@ type Properties struct {
 
 // AsyncImageAsset is one cached result in an async image task, in upstream order.
 type AsyncImageAsset struct {
-	LocalPath     string `json:"local_path"`
-	MimeType      string `json:"mime_type"`
-	FileSize      int64  `json:"file_size"`
-	SourceURL     string `json:"source_url,omitempty"`
-	RevisedPrompt string `json:"revised_prompt,omitempty"`
+	DeferredDownload bool   `json:"deferred_download,omitempty"`
+	LocalPath        string `json:"local_path"`
+	MimeType         string `json:"mime_type"`
+	FileSize         int64  `json:"file_size"`
+	SourceURL        string `json:"source_url,omitempty"`
+	RevisedPrompt    string `json:"revised_prompt,omitempty"`
 }
 
 type TaskPrivateData struct {

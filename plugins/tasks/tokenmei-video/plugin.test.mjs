@@ -9,6 +9,34 @@ const ctx = { model, baseUrl: 'https://api.example/v1/', apiKey: 'test-channel-k
 const request = { model, prompt: 'A scene', seconds: '5', ratio: '9:16' };
 const decode = data => api.protocols.openai_video.decodeRequest({ operation: 'create', model, body: { kind: 'json', value: data } });
 
+for (const size of ['480', '720']) {
+  test(size + '-s accepts the desktop and V6K reference formats with the same duration, price facts and mapping', async () => {
+    const peerBytes = await readFile(new URL('../v6k-seedance25-seconds/plugin.js', import.meta.url));
+    const peer = await import('data:text/javascript;base64,' + peerBytes.toString('base64'));
+    const model = '全能视频2.5-301010-' + size + '-s';
+    const raw = { model, prompt: 'Follow the references', ratio: '9:16', seconds: 12,
+      omni_reference_task_type: 'reference', content: ['image', 'video', 'audio', 'image'].map((type, i) => ({
+        type: type + '_url', role: 'reference_' + type, [type + '_url']: { url: 'https://media.example/' + i },
+      })) };
+    const context = value => ({ operation: 'create', model, body: { kind: 'json', value } });
+    const driver = { ...ctx, model, upstreamModel: 'seedance2.5-gz' };
+    for (const decoder of [api, peer]) {
+      const intent = decoder.protocols.openai_video.decodeRequest(context(raw));
+      const request = { ...driver, requestBody: intent.requestBody };
+      assert.deepEqual(api.buildSubmitRequest(request).body, { model: driver.upstreamModel,
+        prompt: raw.prompt, duration: 12, ratio: raw.ratio, resolution: size + 'p',
+        reference_images: ['https://media.example/0', 'https://media.example/3'],
+        reference_videos: ['https://media.example/1'], reference_audio: ['https://media.example/2'] });
+      assert.deepEqual(api.extractUsage(request), { seconds: 12, resolution: size + 'p' });
+    }
+    for (const patch of [{ resolution: '1080p' }, { resolution: size === '480' ? '720p' : '480p' }, { duration: 13 },
+      { ratio: 'adaptive' }, { referenceImages: ['https://media.example/other'] }, { seconds: 31 },
+      { content: [raw.content[0], { ...raw.content[0], role: 'reference_video' }] }]) {
+      assert.throws(() => api.protocols.openai_video.decodeRequest(context({ ...raw, ...patch })));
+    }
+  });
+}
+
 test('the shared 720p model keeps its client identity and uses the selected channel mapping', () => {
   const sharedModel = '全能视频2.5-301010-720-聚合';
   assert.ok(api.meta.models.includes(sharedModel));

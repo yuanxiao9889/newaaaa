@@ -1,6 +1,6 @@
 // Standalone New API task plugin. Channel configuration owns the key and model mapping.
 const MODEL = "magi2-video";
-const RESOLUTIONS = ["480p", "720p", "1080p"];
+const RESOLUTIONS = ["720p", "1080p"];
 const RATIOS = ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"];
 const MEDIA = [
   ["images", "reference_image_urls", 10],
@@ -8,7 +8,7 @@ const MEDIA = [
   ["audios", "reference_audio_urls", 3],
 ];
 export const meta = {
-  apiVersion: 1, key: "shuikule-magi2", name: "Shuikule MAGI 2", version: "1.1.0",
+  apiVersion: 1, key: "shuikule-magi2", name: "Shuikule MAGI 2", version: "1.2.0",
   author: { name: "OOpii" }, description: { zh: "MAGI 2 多素材视频生成", en: "MAGI 2 multimodal video generation" },
   website: "https://shuikule.top/api-doc", baseUrl: "https://shuikule.top",
   auth: "api_key", models: [MODEL], protocols: ["openai_video"], fetchMode: "per_task",
@@ -162,7 +162,8 @@ export const protocols = { openai_video: {
   render: function (_ctx, task) {
     const body = task.data || {}, result = {};
     if (body.seconds !== undefined || body.duration !== undefined) { try { result.seconds = String(duration(body.duration === undefined ? body.seconds : body.duration)); } catch (_) { /* Keep unknown upstream values private. */ } }
-    if (RESOLUTIONS.includes(body.resolution)) result.resolution = body.resolution;
+    // Completed tasks keep their original resolution after a catalog tier is retired.
+    if (body.resolution === "480p" || RESOLUTIONS.includes(body.resolution)) result.resolution = body.resolution;
     if (RATIOS.includes(body.aspect_ratio)) result.aspect_ratio = body.aspect_ratio;
     if (task.status === "FAILURE") result.error = { code: "generation_failed", message: safeReason({ fail_reason: task.fail_reason }, {}) };
     // No protected upstream URL is exposed. Canvas uses its authenticated relay /content fallback.

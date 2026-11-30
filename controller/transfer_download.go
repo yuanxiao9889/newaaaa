@@ -172,6 +172,13 @@ func resolveTransferDownload(c *gin.Context, request transferDownloadRequest) (*
 					if artifact.Key != key || i >= len(assets) {
 						continue
 					}
+					if assets[i].DeferredDownload {
+						// The authenticated content handler recovers the original asset.
+						// Until it exists, negotiate the uncached relay URL.
+						if _, err := os.Stat(assets[i].LocalPath); os.IsNotExist(err) {
+							return result, nil
+						}
+					}
 					file, err := os.Open(assets[i].LocalPath)
 					if err != nil {
 						return nil, missing

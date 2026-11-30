@@ -3,11 +3,13 @@ package gemini
 import (
 	"testing"
 
-	"github.com/QuantumNous/new-api/dto"
+	"github.com/stretchr/testify/require"
+
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 )
 
-func TestValidateGeminiImageOutputForBillingRejectsZeroOutputTokens(t *testing.T) {
+func TestValidateGeminiImageOutputForBillingAcceptsImageWithZeroOutputTokens(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		Request: &dto.GeminiChatRequest{
 			GenerationConfig: dto.GeminiChatGenerationConfig{
@@ -37,9 +39,15 @@ func TestValidateGeminiImageOutputForBillingRejectsZeroOutputTokens(t *testing.T
 		},
 	}
 
-	if err := validateGeminiImageOutputForBilling(info, resp); err == nil {
-		t.Fatal("expected zero output token Gemini image response to be rejected")
+	require.Nil(t, validateGeminiImageOutputForBilling(info, resp))
+	resp.Candidates[0].Content.Parts = []dto.GeminiPart{
+		{FileData: &dto.GeminiFileData{MimeType: "image/png", FileUri: "https://cdn.example/result.png"}},
+		{Thought: true, FileData: &dto.GeminiFileData{MimeType: "image/png", FileUri: "https://cdn.example/thought.png"}},
 	}
+	require.Nil(t, validateGeminiImageOutputForBilling(info, resp))
+	require.Equal(t, 1, geminiResponseImageCount(resp))
+	resp.Candidates[0].Content.Parts = nil
+	require.NotNil(t, validateGeminiImageOutputForBilling(info, resp))
 }
 
 func TestValidateGeminiImageOutputForBillingAllowsTextRequest(t *testing.T) {

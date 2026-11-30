@@ -1,6 +1,6 @@
 export const meta = {
   apiVersion: 1, key: "aicost-seedream55", name: "AICost Seedream 5.5",
-  version: "1.0.2", author: { name: "OOpii" }, auth: "api_key",
+  version: "1.0.3", author: { name: "OOpii" }, auth: "api_key",
   models: ["dou-5-5", "seedream-5.5"], protocols: ["openai_image"], fetchMode: "per_task",
   baseUrl: "https://www.aicost.me",
   description: { en: "Seedream 5.5 generation and reference image editing", zh: "Seedream 5.5 图片生成与参考图编辑" },
@@ -44,6 +44,10 @@ function normalize(ctx) {
     if (refs.length > 10 || refs.some(value => typeof value !== "string" || !/^(https?:\/\/|data:image\/)/i.test(value))) throw new Error("Seedream 5.5 supports at most 10 URL or data URI references");
     for (const name of REFERENCES) delete fields[name];
     fields.image = refs;
+  }
+  // AICost returns a 2688x1512 original for this upstream generation size.
+  if (ctx.operation === "generate" && !files.length && !fields.image && fields.size === "2048x1152") {
+    fields.size = "3840x2160";
   }
   if (!fields.size && (fields.aspect_ratio || fields.ratio)) {
     fields.size = RATIO_SIZES[fields.aspect_ratio || fields.ratio];

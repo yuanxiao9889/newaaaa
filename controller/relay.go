@@ -725,9 +725,11 @@ func executeTaskSubmissionWith(
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
 	var result *relay.TaskSubmitResult
+	completed := false
 	var acceptedHealth *model.ChannelAutoSwitchTicket
 	var taskErr *taskdto.TaskError
 	durable := false
+	inlineResultAvailable := false
 	retainRetryBody := false
 	stage := "start"
 	defer func() {
@@ -738,7 +740,7 @@ func executeTaskSubmissionWith(
 		}
 		// The client of a relayed event stream already holds the vendor's
 		// work, so the submission is billed instead of refunded.
-		if !durable && relayInfo.Billing != nil && !c.Writer.Written() {
+		if !durable && !inlineResultAvailable && relayInfo.Billing != nil && !c.Writer.Written() {
 			diagnostics.refund(stage)
 			relayInfo.Billing.Refund(c)
 		}
@@ -820,6 +822,7 @@ func executeTaskSubmissionWith(
 			videoRetry.AttemptStartedAtMS = time.Now().UnixMilli()
 		}
 		result, taskErr = submit(c, relayInfo)
+		completed = taskErr == nil && result != nil && result.Immediate != nil && result.Immediate.Status == model.TaskStatusSuccess
 		if taskErr == nil && result != nil {
 			acceptedHealth = service.AutoSwitchAttempt(c)
 			// An accepted job owns the probe even if local persistence or
@@ -827,7 +830,7 @@ func executeTaskSubmissionWith(
 			service.DetachAutoSwitchAttempt(c)
 			service.RecordAutoSwitchTaskResult(c, &model.Task{PrivateData: model.TaskPrivateData{AutoSwitch: acceptedHealth}}, result.Immediate)
 		}
-		if requestErr := c.Request.Context().Err(); requestErr != nil {
+		if requestErr := c.Request.Context().Err(); requestErr != nil && !completed {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 			service.RecordAutoSwitchTaskSubmissionFailure(c, taskErr)
@@ -880,6 +883,14 @@ func executeTaskSubmissionWith(
 		diagnostics.failed("submit", "missing_result", taskErr, false)
 		return nil, taskErr
 	}
+	// Once the provider has completed paid work, finish the local durable
+	// handoff even if the client's deadline expired during the POST.
+	if completed {
+		original := c.Request
+		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(original.Context()), 30*time.Second)
+		c.Request = original.WithContext(settleCtx)
+		defer func() { c.Request = original; cancel() }()
+	}
 	if requestErr := c.Request.Context().Err(); requestErr != nil {
 		diagnostics.cancelled("before_reserve", retryParam.GetRetry()+1)
 		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -890,12 +901,14 @@ func executeTaskSubmissionWith(
 	// after the barrier normally has a zero positive delta. A relayed event
 	// stream is billed even when this reserve fails: settlement then charges
 	// past the available quota, as it does for any usage above its reservation.
+	finalReserveFailed := false
 	if relayInfo.Billing != nil {
 		stage = "reserve"
 		diagnostics.reserve("reserve_start", result.Quota)
 		if reserveErr := relayInfo.Billing.Reserve(result.Quota); reserveErr != nil {
 			common.SysError("reserve adjusted task billing error: " + reserveErr.Error())
-			if !c.Writer.Written() {
+			finalReserveFailed = true
+			if !c.Writer.Written() && !completed {
 				taskErr = service.TaskErrorFromAPIError(types.NewError(reserveErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry()))
 				diagnostics.failed("reserve", "insufficient_quota", taskErr, false)
 				return nil, taskErr
@@ -931,6 +944,9 @@ func executeTaskSubmissionWith(
 	task.PrivateData.BillingState = service.TaskBillingStatePending
 	task.PrivateData.UsageAccountingMode = model.TaskUsageAccountingFinal
 	task.PrivateData.PreConsumedQuota = result.Quota
+	if finalReserveFailed {
+		task.PrivateData.PreConsumedQuota = relayInfo.Billing.GetPreConsumedQuota()
+	}
 	task.PrivateData.ActualQuota = result.Quota
 	task.PrivateData.BillingUpdatedAt = time.Now().Unix()
 	task.PrivateData.ChannelRetryPath = append([]string(nil), c.GetStringSlice("use_channel")...)
@@ -1016,14 +1032,18 @@ func executeTaskSubmissionWith(
 		common.SysError(common.LogText("insert task error: %s", insertErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
 		diagnostics.failed("insert", "database_error", taskErr, false)
-		// The client of a relayed event stream already holds the vendor's
-		// work, so it is settled and logged without a task row.
-		if c.Writer.Written() {
+		// An inline-only completed response is already in memory and its
+		// consumer does not need a database row to retrieve the image.
+		inlineResultAvailable = completed && task.PrivateData.ResultDiscarded && !c.Writer.Written()
+		if c.Writer.Written() || inlineResultAvailable {
 			if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
-				common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
-				return nil, taskErr
+				logger.LogError(c, common.LogText("completed response accounting requires reconciliation: task=%s user=%d channel=%d quota=%d error=%s", task.TaskID, task.UserId, task.ChannelId, result.Quota, settleErr.Error()))
+			} else {
+				service.LogTaskConsumption(c, relayInfo, task)
 			}
-			service.LogTaskConsumption(c, relayInfo, task)
+			if inlineResultAvailable {
+				return &taskSubmissionOutcome{Result: result, Task: task, RelayInfo: relayInfo}, nil
+			}
 		}
 		return nil, taskErr
 	}
@@ -1042,6 +1062,11 @@ func executeTaskSubmissionWith(
 		task.PrivateData.BillingError = "task submit settlement deferred"
 		if persistErr := model.ApplyTaskBillingAccounting(task, 0, 0); persistErr != nil {
 			logger.LogError(c, "persist deferred task settlement failed: "+persistErr.Error())
+		} else if completed {
+			// The pending charge and its actual amount are durable. Deliver the
+			// existing result without claiming settlement or repeating the POST.
+			task.Data = result.TaskData
+			return &taskSubmissionOutcome{Result: result, Task: task, RelayInfo: relayInfo}, nil
 		}
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
 		diagnostics.failed("settle", "billing_error", taskErr, true)

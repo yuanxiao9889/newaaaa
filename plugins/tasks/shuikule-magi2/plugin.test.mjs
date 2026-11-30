@@ -14,7 +14,7 @@ function decode(params) {
 
 test('duration never enters the billing facts and all references reach workbench metadata in order', () => {
   const images = media('image', 10), videos = media('video', 5), audios = media('audio', 3);
-  for (const resolution of ['480p', '720p', '1080p']) {
+  for (const resolution of ['720p', '1080p']) {
     for (const duration of [4, 30]) {
       const { requestBody } = decode({ resolution, duration, ratio: '21:9', images, videos, audios });
       const ctx = { ...channel, requestBody };
@@ -36,7 +36,11 @@ test('validates before submitting and counts Unicode code points', () => {
     { images: media('image', 11) }, { videos: media('video', 6) }, { audios: media('audio', 4) },
     { start_frame: media('frame', 1) }, { end_frame: media('frame', 1) },
     { duration: 3 }, { duration: 31 }, { duration: 4.5 }, { seconds: 5, duration: 4 },
-    { resolution: '4k' }, { ratio: '2:1' }, { prompt: '🎞'.repeat(30001) },
+    { resolution: '480p' }, { resolution: '4k' }, { ratio: '2:1' }, { prompt: '🎞'.repeat(30001) },
   ]) assert.throws(() => decode(params));
   assert.equal(decode({ audios: media('audio', 1) }).action, 'image_to_video');
+});
+
+test('retired 480p tasks retain their saved resolution in status responses', () => {
+  assert.equal(plugin.protocols.openai_video.render({}, { data: { resolution: '480p' } }).resolution, '480p');
 });

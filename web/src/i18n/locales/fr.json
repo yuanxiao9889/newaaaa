@@ -5637,6 +5637,7 @@
     "PostgreSQL offers strong reliability guarantees. Double check your maintenance window and retention policies before going live.": "PostgreSQL offre de solides garanties de fiabilité. Vérifiez votre fenêtre de maintenance et vos politiques de rétention avant la mise en production.",
     "Power AI applications, manage digital assets, connect the Future": "Propulser les applications IA, gérer les actifs numériques, connecter l'Avenir",
     "Powerful API Management Platform": "Plateforme puissante de gestion d'API",
+    "Pre-charge refunded · {{amount}}": "Pré-débit remboursé · {{amount}}",
     "Pre-charged": "Prélevé",
     "Pre-charged at submission; settled or refunded after completion.": "Prélevé à la soumission, puis réglé ou remboursé après la fin.",
     "Pre-Consume for Free Models": "Pré-consommation pour les modèles gratuits",

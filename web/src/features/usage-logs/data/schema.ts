@@ -47,4 +47,5 @@ export const usageLogSchema = z.object({
   upstream_request_id: z.string().default(''),
 })
 
-export type UsageLog = z.infer<typeof usageLogSchema>
+type UsageLogRecord = z.infer<typeof usageLogSchema>
+export type UsageLog = UsageLogRecord & { taskRefund?: UsageLogRecord }

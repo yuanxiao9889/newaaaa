@@ -55,37 +55,37 @@ func isGeminiImageOutputRequest(info *relaycommon.RelayInfo) bool {
 	return false
 }
 
-func geminiChatResponseHasImageOutput(response *dto.GeminiChatResponse) bool {
+func geminiResponseImageCount(response *dto.GeminiChatResponse) int {
 	if response == nil {
-		return false
+		return 0
 	}
+	count := 0
 	for _, candidate := range response.Candidates {
 		for _, part := range candidate.Content.Parts {
+			if part.Thought {
+				continue
+			}
+			if service.GeminiImageFileURL(&part) != "" {
+				count++
+				continue
+			}
 			if part.InlineData != nil &&
 				strings.HasPrefix(strings.ToLower(part.InlineData.MimeType), "image/") &&
 				strings.TrimSpace(part.InlineData.Data) != "" {
-				return true
+				count++
 			}
 		}
 	}
-	return false
+	return count
 }
 
 func validateGeminiImageOutputForBilling(info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) *types.NewAPIError {
 	if !isGeminiImageOutputRequest(info) {
 		return nil
 	}
-	if response == nil || !geminiChatResponseHasImageOutput(response) {
+	if geminiResponseImageCount(response) == 0 {
 		return types.NewOpenAIError(
 			errors.New("image generation failed: Gemini returned no image result"),
-			types.ErrorCodeEmptyResponse,
-			http.StatusInternalServerError,
-		)
-	}
-	metadata := response.UsageMetadata
-	if metadata.TotalTokenCount > 0 && metadata.CandidatesTokenCount+metadata.ThoughtsTokenCount <= 0 {
-		return types.NewOpenAIError(
-			errors.New("image generation failed: Gemini output tokens is 0"),
 			types.ErrorCodeEmptyResponse,
 			http.StatusInternalServerError,
 		)
@@ -203,27 +203,14 @@ func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, r
 	metadata := response.GetUsageMetadata()
 	if dto.HasGeminiUsageMetadataTokens(metadata) {
 		usage := buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
-		patchGeminiZeroCompletionUsage(c, info, &usage, geminiResponseUsageText(response), geminiResponseInlineImageCount(response))
+		patchGeminiZeroCompletionUsage(c, info, &usage, geminiResponseUsageText(response), geminiResponseImageCount(response))
 		return usage
 	}
-	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), info.UpstreamModelName, info.GetEstimatePromptTokens())
+	text := geminiResponseUsageText(response)
+	usage := service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
+	patchGeminiZeroCompletionUsage(c, info, usage, text, geminiResponseImageCount(response))
 	attachEstimatedGeminiBillingUsage(usage)
 	return *usage
-}
-
-func geminiResponseInlineImageCount(response *dto.GeminiChatResponse) int {
-	if response == nil {
-		return 0
-	}
-	count := 0
-	for _, candidate := range response.Candidates {
-		for _, part := range candidate.Content.Parts {
-			if part.InlineData != nil && part.InlineData.MimeType != "" {
-				count++
-			}
-		}
-	}
-	return count
 }
 
 func responseGeminiChat2OpenAI(c *gin.Context, response *dto.GeminiChatResponse) *dto.OpenAITextResponse {
@@ -294,13 +281,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		countGeminiBillableFunctionCalls(info, &geminiResponse)
 
 		// 统计图片数量
-		for _, candidate := range geminiResponse.Candidates {
-			for _, part := range candidate.Content.Parts {
-				if part.InlineData != nil && part.InlineData.MimeType != "" {
-					imageCount++
-				}
-			}
-		}
+		imageCount += geminiResponseImageCount(&geminiResponse)
 		responseText.WriteString(geminiResponseUsageText(&geminiResponse))
 
 		// 更新使用量统计

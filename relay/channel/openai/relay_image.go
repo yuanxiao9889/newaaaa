@@ -21,6 +21,26 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+type imageReplyMetadata struct {
+	Error any             `json:"error"`
+	Usage json.RawMessage `json:"usage"`
+}
+
+func (envelope *imageReplyMetadata) imageUsage(c *gin.Context, info *relaycommon.RelayInfo, responseBody []byte) dto.Usage {
+	// A completed image is deliverable even if the optional accounting data
+	// uses a dialect the gateway cannot decode.
+	var usage dto.Usage
+	if len(envelope.Usage) > 0 {
+		if err := common.Unmarshal(envelope.Usage, &usage); err != nil || usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.PromptTokens < 0 || usage.CompletionTokens < 0 || usage.TotalTokens < 0 {
+			logger.LogWarn(c, common.LogText("upstream image usage unavailable; using existing missing-usage billing"))
+			usage = dto.Usage{}
+		}
+	}
+	service.NormalizeOpenAIImageUsage(&usage)
+	applyUsagePostProcessing(info, &usage, responseBody)
+	return usage
+}
+
 // OpenaiImageHandler handles non-streaming OpenAI image responses
 // (generations/edits), returning the parsed usage for billing.
 func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -31,13 +51,13 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 
-	var usageResp dto.SimpleResponse
-	err = common.Unmarshal(responseBody, &usageResp)
+	var envelope imageReplyMetadata
+	err = common.Unmarshal(responseBody, &envelope)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if oaiError := usageResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
+	if oaiError := dto.GetOpenAIError(envelope.Error); oaiError != nil && oaiError.Type != "" {
 		accepted := openaiImageResponseCount(responseBody) > 0 || gjson.GetBytes(responseBody, "id").Exists() || gjson.GetBytes(responseBody, "task_id").Exists() || gjson.GetBytes(responseBody, "status").Exists()
 		return nil, service.NewUpstreamImageResponseError(*oaiError, resp.StatusCode, accepted)
 	}
@@ -52,9 +72,8 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	service.NormalizeOpenAIImageUsage(&usageResp.Usage)
-	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
-	return &usageResp.Usage, nil
+	usage := envelope.imageUsage(c, info, responseBody)
+	return &usage, nil
 }
 
 // openaiImageResponseCount counts billable images in an OpenAI-format image
@@ -244,16 +263,15 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 	// Only decode usage/error. Do not Unmarshal data[] into dto.ImageResponse —
 	// b64_json values are large and would be copied into Go strings then
 	// re-marshaled for each SSE event.
-	var usageResp dto.SimpleResponse
-	if err := common.Unmarshal(responseBody, &usageResp); err != nil {
+	var envelope imageReplyMetadata
+	if err := common.Unmarshal(responseBody, &envelope); err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if oaiError := usageResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
+	if oaiError := dto.GetOpenAIError(envelope.Error); oaiError != nil && oaiError.Type != "" {
 		accepted := openaiImageResponseCount(responseBody) > 0 || gjson.GetBytes(responseBody, "id").Exists() || gjson.GetBytes(responseBody, "task_id").Exists() || gjson.GetBytes(responseBody, "status").Exists()
 		return nil, service.NewUpstreamImageResponseError(*oaiError, resp.StatusCode, accepted)
 	}
-	service.NormalizeOpenAIImageUsage(&usageResp.Usage)
-	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
+	usage := envelope.imageUsage(c, info, responseBody)
 
 	info.UpdateImageCount(openaiImageResponseCount(responseBody))
 
@@ -268,10 +286,10 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 		info.SetFirstResponseTime()
 	}
 
-	validUsage := service.ValidUsage(&usageResp.Usage)
+	validUsage := service.ValidUsage(&usage)
 	var usageJSON []byte
 	if validUsage {
-		usageJSON, err = common.Marshal(usageResp.Usage)
+		usageJSON, err = common.Marshal(usage)
 		if err != nil {
 			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 		}
@@ -311,7 +329,7 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 			if info != nil && info.StreamStatus != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, writeErr)
 			}
-			return &usageResp.Usage, nil
+			return &usage, nil
 		}
 		emitted++
 	}
@@ -319,7 +337,7 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 		if info != nil && info.StreamStatus != nil {
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 		}
-		return &usageResp.Usage, nil
+		return &usage, nil
 	}
 	if info != nil {
 		info.ReceivedResponseCount += emitted
@@ -328,7 +346,7 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 		}
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 	}
-	return &usageResp.Usage, nil
+	return &usage, nil
 }
 
 func writeOpenaiImageStreamDone(c *gin.Context) error {

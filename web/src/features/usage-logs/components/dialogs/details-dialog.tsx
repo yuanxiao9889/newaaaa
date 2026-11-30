@@ -508,6 +508,10 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const { t } = useTranslation()
   const { copiedText, copyToClipboard } = useCopyToClipboard({ notify: false })
   const other = parseLogOther(props.log.other)
+  const billingLog = props.log.taskRefund ?? props.log
+  const billingOther = props.log.taskRefund
+    ? parseLogOther(billingLog.other)
+    : other
   const typeConfig = getLogTypeConfig(props.log.type)
 
   const isViolation = isViolationFeeLog(other)
@@ -697,7 +701,11 @@ export function DetailsDialog(props: DetailsDialogProps) {
         <>
           {t('Log Details')}
           <StatusBadge
-            label={t(typeConfig.label)}
+            label={
+              props.log.taskRefund
+                ? t('Failed · fully refunded')
+                : t(typeConfig.label)
+            }
             variant={typeConfig.color as StatusBadgeProps['variant']}
             size='sm'
             copyable={false}
@@ -1026,10 +1034,10 @@ export function DetailsDialog(props: DetailsDialogProps) {
           </DetailSection>
         )}
 
-        {other && (
+        {billingOther && (
           <AsyncTaskBillingSection
-            log={props.log}
-            other={other}
+            log={billingLog}
+            other={billingOther}
             isAdmin={props.isAdmin}
           />
         )}
@@ -1562,7 +1570,8 @@ function AsyncTaskBillingSection(props: {
         value: formatLogQuota(other.actual_quota),
         mono: true,
       },
-      log.type === LOG_TYPE_ENUM.REFUND && {
+      (log.type === LOG_TYPE_ENUM.REFUND ||
+        log.type === LOG_TYPE_ENUM.PRE_CONSUME_ROLLBACK) && {
         label: t('Refund amount'),
         value: formatLogQuota(log.quota),
         mono: true,

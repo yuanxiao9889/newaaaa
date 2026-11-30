@@ -1,6 +1,6 @@
 export const meta = {
   apiVersion: 1, key: "mai-seedream55", name: "MAI Token Seedream 5.5",
-  version: "1.0.2", author: { name: "OOpii" }, auth: "api_key",
+  version: "1.0.3", author: { name: "OOpii" }, auth: "api_key",
   models: ["dou-5-5", "seedream-5.5"], protocols: ["openai_image"], fetchMode: "per_task",
   baseUrl: "https://api.mai-token.com",
   description: { en: "Seedream 5.5 image tasks with supported aspect ratios", zh: "Seedream 5.5 图片任务与可用画幅适配" },
@@ -8,8 +8,6 @@ export const meta = {
   usageExamples: [{ label: "Image", facts: { image_count: 1 } }],
 };
 
-// Existing channel presets are preserved; unsupported ultrawide requests are
-// declined during candidate decoding, before channel selection and charging.
 const SIZES = {
   "1024x1024": {
     "quality": "1080P",
@@ -154,7 +152,10 @@ const SIZES = {
   "2048x878": {
     "quality": "1440p",
     "aspect_ratio": "21:9"
-  }
+  },
+  "1568x672": { "quality": "1080p", "aspect_ratio": "21:9" },
+  "2352x1008": { "quality": "1440p", "aspect_ratio": "21:9" },
+  "3136x1344": { "quality": "2K", "aspect_ratio": "21:9" }
 };
 const REFERENCES = ["image", "images", "image_url", "image_urls", "reference_images", "input_reference"];
 const DETAIL = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max" };
@@ -173,23 +174,16 @@ function normalize(body) {
   } else throw new Error("JSON or multipart image request required");
   if (typeof input.prompt !== "string" || !input.prompt.trim()) throw new Error("prompt is required");
   if (input.n !== undefined && String(input.n) !== "1") throw new Error("Seedream 5.5 requires n=1");
-  const ratios = [input.aspect_ratio, input.ratio].filter(value => value !== undefined);
-  if (input.size !== undefined) {
-    const match = /^([1-9][0-9]*)x([1-9][0-9]*)$/.exec(input.size);
-    if (match) {
-      const w = Number(match[1]), h = Number(match[2]);
-      const distance = Math.abs(w * 3 - h * 7);
-      if (Number.isSafeInteger(w) && Number.isSafeInteger(h) && distance <= 7 && distance <= h * 7 * 0.005) ratios.push("21:9");
-    }
-  }
-  if (ratios.some(value => typeof value === "string" && /^(21:9|7:3)$/.test(value))) throw new Error("MAI Token Seedream 5.5 does not currently accept 21:9; use another channel");
   if (input.mask !== undefined || (input.background && !["auto", "opaque"].includes(input.background))) throw new Error("MAI Token Seedream 5.5 does not support masks or transparent backgrounds");
-  if (input.aspect_ratio && input.ratio && input.aspect_ratio !== input.ratio) throw new Error("Conflicting aspect ratios");
+  const ratios = [input.aspect_ratio, input.ratio]
+    .filter(value => value !== undefined)
+    .map(value => value === "7:3" ? "21:9" : value);
+  if (ratios.length === 2 && ratios[0] !== ratios[1]) throw new Error("Conflicting aspect ratios");
   const preset = input.size ? SIZES[input.size] : null;
   if (input.size && !preset) throw new Error("Unsupported MAI Token Seedream 5.5 size");
-  const ratio = preset ? preset.aspect_ratio : input.aspect_ratio || input.ratio || "1:1";
+  const ratio = preset ? preset.aspect_ratio : (ratios[0] ?? "1:1");
   if (ratios.some(value => value !== ratio)) throw new Error("Size and aspect ratio do not match");
-  if (!["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "2:1", "1:2", "4:5", "5:4"].includes(ratio)) throw new Error("Unsupported MAI Token Seedream 5.5 aspect ratio");
+  if (!["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "2:1", "1:2", "4:5", "5:4", "21:9"].includes(ratio)) throw new Error("Unsupported MAI Token Seedream 5.5 aspect ratio");
   const output = { prompt: input.prompt, n: 1, "async": true, stream: false, aspect_ratio: ratio, quality: preset ? preset.quality : "2K" };
   if (input.resolution !== undefined) {
     if (preset && String(input.resolution).toLowerCase() !== preset.quality.toLowerCase()) throw new Error("Size and resolution do not match");
@@ -238,7 +232,7 @@ function imageResult(body) {
   return object(item) && (publicURL(item.url) || typeof item.b64_json === "string" && item.b64_json.length) ? item : null;
 }
 export function buildSubmitRequest(ctx) {
-  if (!ctx.requestBody || ctx.requestBody.n !== 1 || ctx.requestBody.aspect_ratio === "21:9") throw new Error("Invalid normalized MAI Token image request");
+  if (!ctx.requestBody || ctx.requestBody.n !== 1) throw new Error("Invalid normalized MAI Token image request");
   return { url: base(ctx) + "/v1/images/generations", method: "POST", headers: { Authorization: "Bearer " + ctx.apiKey, "Content-Type": "application/json" }, body: { ...ctx.requestBody, model: ctx.upstreamModel || ctx.model } };
 }
 export function parseTaskResult(ctx, body) {

@@ -82,6 +82,12 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
   })
 
   if (props.variants.length === 0) return props.children
+  let modelTabLabel = t('Default')
+  if (props.hasModelUnitPrice) {
+    modelTabLabel = t('Model Pricing')
+  } else if (props.ordinaryPricing) {
+    modelTabLabel = t('Ordinary OpenAI')
+  }
   return (
     <Tabs
       value={selected}
@@ -91,13 +97,7 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
         aria-label={t('Provider')}
         className='max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto'
       >
-        <TabsTrigger value='__model__'>
-          {props.hasModelUnitPrice
-            ? t('Model Pricing')
-            : props.ordinaryPricing
-              ? t('Ordinary OpenAI')
-              : t('Default')}
-        </TabsTrigger>
+        <TabsTrigger value='__model__'>{modelTabLabel}</TabsTrigger>
         {!props.ordinaryPricing && props.onConfigureOrdinaryPricing && (
           <TabsTrigger value='__ordinary__'>{t('Ordinary OpenAI')}</TabsTrigger>
         )}

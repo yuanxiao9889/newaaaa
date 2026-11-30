@@ -10,13 +10,39 @@ const mai=plugins['mai-seedream55'], aicost=plugins['aicost-seedream55'];
 const ctx={model:'dou-5-5',upstreamModel:'seedream-5.5',baseUrl:'https://upstream.example/v1/',apiKey:'fixture',publicTaskId:'task-local'};
 function decode(plugin, value, body) {return plugin.protocols.openai_image.decodeRequest({model:ctx.model,operation:body?'edit':'generate',body:body||{kind:'json',value:{prompt:'draw',...value}}});}
 function build(plugin,value,body) {return plugin.buildSubmitRequest({...ctx,requestBody:decode(plugin,value,body).requestBody});}
-test('wide requests exclude MAI before submission while AICost accepts',()=>{
+test('MAI submits ultrawide presets and ratio aliases with their requested quality', () => {
+ for (const [size, quality] of [
+  ['1456x624', '1080P'], ['1568x672', '1080p'], ['1792x768', '1080p'],
+  ['2048x878', '1440p'], ['2352x1008', '1440p'], ['3024x1296', '2K'], ['3136x1344', '2K'],
+ ]) {
+  const { body } = build(mai, { size });
+  assert.equal(body.aspect_ratio, '21:9');
+  assert.equal(body.quality, quality);
+ }
+ for (const fields of [{ aspect_ratio: '21:9' }, { ratio: '7:3' }, { size: '2048x878', aspect_ratio: '7:3', ratio: '21:9' }]) {
+  assert.equal(build(mai, fields).body.aspect_ratio, '21:9');
+ }
+ const edit = build(mai, null, { kind: 'multipart', fields: { prompt: ['edit'], size: ['2048x878'], image: ['https://cdn.example/ref.png'] } });
+ assert.equal(edit.body.aspect_ratio, '21:9');
+ assert.equal(edit.body.content[0].image_url.url, 'https://cdn.example/ref.png');
+ assert.throws(() => build(mai, { size: '2048x878', ratio: '16:9' }), /Size and aspect ratio/);
+ assert.throws(() => build(mai, { ratio: '7:3', aspect_ratio: '16:9' }), /Conflicting aspect ratios/);
+ assert.throws(() => build(mai, { aspect_ratio: '22:9' }), /Unsupported/);
+});
+test('AICost requests the larger exact 16:9 preset for explicit text-to-image sizes', () => {
+ assert.equal(build(aicost, { size: '2048x1152' }).body.size, '3840x2160');
+ assert.equal(build(aicost, { aspect_ratio: '16:9' }).body.size, '2048x1152');
+ assert.equal(build(aicost, { size: '2048x878' }).body.size, '2048x878');
+ const value = { prompt: 'edit', size: '2048x1152', image: ['https://cdn.example/ref.png'] };
+ assert.equal(build(aicost, value).body.size, '2048x1152');
+ assert.equal(build(aicost, null, { kind: 'json', value }).body.size, '2048x1152');
+});
+test('AICost accepts ultrawide sizes, ratios and file-only edits',()=>{
  for (const fields of [{size:'2048x878'},{size:'1792x768'},{size:'3024x1296'},{size:'3136x1344'},{aspect_ratio:'21:9'},{ratio:'7:3'}]) {
-  assert.throws(()=>decode(mai,fields),/21:9/);
   const result=build(aicost,fields);assert.equal(result.body.model,'seedream-5.5');assert.ok(result.body.size);
  }
  const body={kind:'multipart',fields:{prompt:['edit'],size:['2048x878']},files:[{field:'image[]',ref:'request_file:image[]',filename:'ref.png'}]};
- assert.throws(()=>decode(mai,null,body),/21:9/);
+ assert.throws(()=>decode(mai,null,body),/requires public reference URLs/);
  const result=build(aicost,null,body);assert.equal(result.url,'https://upstream.example/v1/images/edits');assert.equal(result.parts.find(p=>p.fileRef).fileRef,'request_file:image[]');
 });
 test('MAI preserves nonwide size conversion and URL reference order',()=>{

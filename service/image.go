@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -78,17 +79,14 @@ func GetImageFromUrl(url string) (mimeType string, data string, err error) {
 		return "", "", fmt.Errorf("failed to download image: %w", err)
 	}
 	defer resp.Body.Close()
+	return encodeDownloadedImage(resp, int64(constant.MaxFileDownloadMB)<<20)
+}
 
+func encodeDownloadedImage(resp *http.Response, maxImageSize int64) (string, string, error) {
 	// Check HTTP status code
 	if resp.StatusCode != http.StatusOK {
 		return "", "", fmt.Errorf("failed to download image: HTTP %d", resp.StatusCode)
 	}
-
-	contentType := resp.Header.Get("Content-Type")
-	if contentType != "application/octet-stream" && !strings.HasPrefix(contentType, "image/") {
-		return "", "", fmt.Errorf("invalid content type: %s, required image/*", contentType)
-	}
-	maxImageSize := int64(constant.MaxFileDownloadMB * 1024 * 1024)
 
 	// Check Content-Length if available
 	if resp.ContentLength > maxImageSize {
@@ -96,30 +94,35 @@ func GetImageFromUrl(url string) (mimeType string, data string, err error) {
 	}
 
 	// Use LimitReader to prevent reading oversized images
-	limitReader := io.LimitReader(resp.Body, maxImageSize)
+	limitReader := io.LimitReader(resp.Body, maxImageSize+1)
 	buffer := &bytes.Buffer{}
 
 	written, err := io.Copy(buffer, limitReader)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to read image data: %w", err)
 	}
-	if written >= maxImageSize {
+	if written > maxImageSize {
 		return "", "", fmt.Errorf("image size exceeds maximum allowed size of %d bytes", maxImageSize)
 	}
 
-	data = base64.StdEncoding.EncodeToString(buffer.Bytes())
-	mimeType = contentType
-
-	// Handle application/octet-stream type
-	if mimeType == "application/octet-stream" {
-		_, format, _, err := DecodeBase64ImageData(data)
-		if err != nil {
-			return "", "", err
-		}
-		mimeType = "image/" + format
+	mimeType, err := downloadedImageMIME(buffer.Bytes(), resp.Header.Get("Content-Type"))
+	if err != nil {
+		return "", "", err
 	}
+	return mimeType, base64.StdEncoding.EncodeToString(buffer.Bytes()), nil
+}
 
-	return mimeType, data, nil
+// A number of CDNs serve valid images with a generic or incorrect MIME type.
+// Decodable raster bytes identify the result more reliably than that header.
+func downloadedImageMIME(data []byte, header string) (string, error) {
+	if _, format, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+		return "image/" + format, nil
+	}
+	mimeType, _, _ := mime.ParseMediaType(header)
+	if strings.HasPrefix(mimeType, "image/") {
+		return mimeType, nil
+	}
+	return "", fmt.Errorf("invalid image content type: %s", header)
 }
 
 func DecodeUrlImageData(imageUrl string) (image.Config, string, error) {
@@ -135,10 +138,9 @@ func DecodeUrlImageData(imageUrl string) (image.Config, string, error) {
 		return image.Config{}, "", err
 	}
 
-	mimeType := response.Header.Get("Content-Type")
-
-	if mimeType != "application/octet-stream" && !strings.HasPrefix(mimeType, "image/") {
-		return image.Config{}, "", fmt.Errorf("invalid content type: %s, required image/*", mimeType)
+	mimeType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil || (mimeType != "application/octet-stream" && !strings.HasPrefix(mimeType, "image/")) {
+		return image.Config{}, "", fmt.Errorf("invalid content type: %s, required image/*", response.Header.Get("Content-Type"))
 	}
 
 	var readData []byte

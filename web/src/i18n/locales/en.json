@@ -5637,6 +5637,7 @@
     "PostgreSQL offers strong reliability guarantees. Double check your maintenance window and retention policies before going live.": "PostgreSQL offers strong reliability guarantees. Double check your maintenance window and retention policies before going live.",
     "Power AI applications, manage digital assets, connect the Future": "Power AI applications, manage digital assets, connect the Future",
     "Powerful API Management Platform": "Powerful API Management Platform",
+    "Pre-charge refunded · {{amount}}": "Pre-charge refunded · {{amount}}",
     "Pre-charged": "Pre-charged",
     "Pre-charged at submission; settled or refunded after completion.": "Pre-charged at submission; settled or refunded after completion.",
     "Pre-Consume for Free Models": "Pre-Consume for Free Models",

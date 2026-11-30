@@ -5637,6 +5637,7 @@
     "PostgreSQL offers strong reliability guarantees. Double check your maintenance window and retention policies before going live.": "PostgreSQL 提供强大的可靠性保证。在上线之前，请仔细检查您的维护窗口和保留策略。",
     "Power AI applications, manage digital assets, connect the Future": "承载 AI 应用，管理数字资产，连接未来",
     "Powerful API Management Platform": "强大的 API 管理平台",
+    "Pre-charge refunded · {{amount}}": "已退预扣款·{{amount}}",
     "Pre-charged": "预扣费",
     "Pre-charged at submission; settled or refunded after completion.": "提交时预扣费，完成后结算或退款。",
     "Pre-Consume for Free Models": "免费模型预消耗",

@@ -5637,6 +5637,7 @@
     "PostgreSQL offers strong reliability guarantees. Double check your maintenance window and retention policies before going live.": "PostgreSQL cung cấp các đảm bảo độ tin cậy cao. Hãy kiểm tra kỹ lưỡng cửa sổ bảo trì và các chính sách lưu giữ của bạn trước khi vận hành chính thức.",
     "Power AI applications, manage digital assets, connect the Future": "Vận hành ứng dụng AI, quản lý tài sản số, kết nối Tương lai",
     "Powerful API Management Platform": "Nền tảng Quản lý API mạnh mẽ",
+    "Pre-charge refunded · {{amount}}": "Đã hoàn khoản tạm thu · {{amount}}",
     "Pre-charged": "Đã trừ trước",
     "Pre-charged at submission; settled or refunded after completion.": "Trừ trước khi gửi; sau khi hoàn tất sẽ quyết toán hoặc hoàn tiền.",
     "Pre-Consume for Free Models": "Dùng trước các mô hình miễn phí",

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -178,9 +179,14 @@ func executeInternalAsyncImageTask(ctx context.Context, task *model.Task) error 
 		failInternalAsyncImageTask(ctx, task, "store async image result failed: "+err.Error())
 		return err
 	}
-	// An accepted task ID is insufficient. Count success only after the
-	// provider result has been downloaded and validated as an actual image.
-	service.RecordAutoSwitchTaskResult(ctx, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+	// An unavailable CDN affects channel health, independently of billing for
+	// a completed generation and recovery of its original result.
+	deferred := slices.ContainsFunc(task.PrivateData.ImageAssets, func(asset model.AsyncImageAsset) bool { return asset.DeferredDownload })
+	if deferred {
+		service.RecordAutoSwitchTaskFailure(ctx, task, 0, "", "image_result_unavailable")
+	} else {
+		service.RecordAutoSwitchTaskResult(ctx, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+	}
 
 	now := time.Now().Unix()
 	task.ChannelId = channelID
@@ -737,16 +743,20 @@ func geminiImageResponseToOpenAIImageResponse(body []byte) (dto.ImageResponse, e
 	}
 	for _, candidate := range geminiResp.Candidates {
 		for _, part := range candidate.Content.Parts {
-			if part.InlineData == nil || !strings.HasPrefix(strings.ToLower(part.InlineData.MimeType), "image/") || strings.TrimSpace(part.InlineData.Data) == "" {
+			if part.Thought {
 				continue
 			}
-			imageResp.Data = append(imageResp.Data, dto.ImageData{
-				B64Json: fmt.Sprintf("data:%s;base64,%s", part.InlineData.MimeType, part.InlineData.Data),
-			})
-			return imageResp, nil
+			if inline := part.InlineData; inline != nil && strings.HasPrefix(strings.ToLower(inline.MimeType), "image/") && strings.TrimSpace(inline.Data) != "" {
+				imageResp.Data = append(imageResp.Data, dto.ImageData{B64Json: fmt.Sprintf("data:%s;base64,%s", inline.MimeType, inline.Data)})
+			} else if source := service.GeminiImageFileURL(&part); source != "" {
+				imageResp.Data = append(imageResp.Data, dto.ImageData{Url: source})
+			}
 		}
 	}
-	return imageResp, fmt.Errorf("gemini response returned no image inlineData")
+	if len(imageResp.Data) == 0 {
+		return imageResp, fmt.Errorf("gemini response returned no image result")
+	}
+	return imageResp, nil
 }
 
 func failInternalAsyncImageTask(ctx context.Context, task *model.Task, reason string) {

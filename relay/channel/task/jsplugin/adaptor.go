@@ -622,8 +622,7 @@ func relaysSubmitEvents(c *gin.Context) bool {
 	return native
 }
 
-// submitReplyLimit bounds the submit reply and each of its SSE events. A
-// native route that declares retainResult: false delivers the reply once and
+// A native route that declares retainResult: false delivers the reply once and
 // never persists it, so it may be as large as a downloaded file, which lets a
 // vendor return Base64 images.
 func unretainedReplyLimit(c *gin.Context) int64 {
@@ -641,7 +640,9 @@ func unretainedReplyLimit(c *gin.Context) int64 {
 func submitReplyLimit(c *gin.Context) int64 {
 	if value, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
 		if pinned, ok := value.(pluginruntime.PinnedEndpoint); ok && pinned.Protocol == pluginruntime.ProtocolOpenAIImage {
-			return max(maxInlineFileBytes(), maxTaskPluginPersistedJSONBytes)
+			// MAX_FILE_DOWNLOAD_MB counts file bytes; the HTTP reply includes
+			// Base64 expansion and the surrounding JSON envelope.
+			return ((maxInlineFileBytes()+2)/3)*4 + maxTaskPluginPersistedJSONBytes
 		}
 	}
 	return unretainedReplyLimit(c)
@@ -742,12 +743,15 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	// Only an immediate terminal result goes unpersisted; any other task data
 	// is stored and keeps the persisted limit.
 	dataLimit := int64(maxTaskPluginPersistedJSONBytes)
-	if parsed.Immediate != nil && (parsed.Immediate.Status == "SUCCESS" || parsed.Immediate.Status == "FAILURE") {
-		dataLimit = unretainedReplyLimit(c)
-		if c.GetBool("async_image_worker") && parsed.Immediate.Status == "SUCCESS" {
-			// The image queue checkpoints large completed replies to a file,
-			// not the task JSON column. Pending tasks retain the persisted cap.
+	if parsed.Immediate != nil {
+		switch parsed.Immediate.Status {
+		case model.TaskStatusSuccess:
+			// OpenAI Images delivers completed results in the HTTP response
+			// or checkpoints them to a file in the async worker. Neither
+			// path writes the completed image to the task JSON column.
 			dataLimit = submitReplyLimit(c)
+		case model.TaskStatusFailure:
+			dataLimit = unretainedReplyLimit(c)
 		}
 	}
 	var taskData []byte

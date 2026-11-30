@@ -389,13 +389,17 @@ export function parseTaskResult(ctx,r){return {status:r.status||"UNKNOWN",reason
 				require.NoError(t, db.First(&task, task.ID).Error)
 			}
 			err := executeInternalAsyncImageTask(t.Context(), &task)
-			succeeded := mixed && scenario != "ordinary_wallet_short" && scenario != "ordinary_moderation" || scenario == "vip" || scenario == "503" || scenario == "429" || scenario == "cheaper" || scenario == "resume" || scenario == "no_budget" || scenario == "time_budget" || scenario == "400"
+			succeeded := mixed && scenario != "ordinary_wallet_short" && scenario != "ordinary_moderation" || scenario == "vip" || scenario == "503" || scenario == "429" || scenario == "cheaper" || scenario == "resume" || scenario == "no_budget" || scenario == "time_budget" || scenario == "400" || scenario == "download_error"
 			if succeeded {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
 			}
 			require.NoError(t, db.First(&task, task.ID).Error)
+			if scenario == "download_error" {
+				require.Len(t, task.PrivateData.ImageAssets, 1)
+				assert.True(t, task.PrivateData.ImageAssets[0].DeferredDownload)
+			}
 			wantFirst := int32(1)
 			if scenario == "all_rejected" || scenario == "cycle_limit" {
 				wantFirst = 2
@@ -414,7 +418,7 @@ export function parseTaskResult(ctx,r){return {status:r.status||"UNKNOWN",reason
 			}
 			assert.Equal(t, wantFirst, posts[0].Load())
 			wantBackup := int32(0)
-			if succeeded || scenario == "all_rejected" || scenario == "download_error" || scenario == "cycle_limit" || scenario == "stale_completion" {
+			if succeeded || scenario == "all_rejected" || scenario == "cycle_limit" || scenario == "stale_completion" {
 				wantBackup = 1
 			}
 			if scenario == "category_limit" {

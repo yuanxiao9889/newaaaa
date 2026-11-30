@@ -1097,7 +1097,59 @@ func TestRespondTaskSubmissionErrorWithoutCause(t *testing.T) {
 	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "local_rejection", Source: "system"}, decideTaskRetry(c, &dto.TaskError{StatusCode: http.StatusForbidden, LocalError: true, Message: "billing"}, 2), "local errors stop once the status rules do not force a retry")
 }
 
-func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {
+func TestCompletedSubmissionSettlesAfterFinalReserveFailure(t *testing.T) {
+	events := []string{}
+	db := setupTaskSubmissionDatabase(t, true, &events)
+	billing := &taskSubmissionTestBilling{events: &events, reserveErr: errors.New("adjusted reserve unavailable")}
+	c := taskSubmissionTestContext()
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	c.Request = c.Request.WithContext(ctx)
+	info := taskSubmissionRelayInfo(billing)
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		cancel()
+		return &relay.TaskSubmitResult{Platform: "plugin", Quota: 600, TaskData: []byte(`{"data":[{"url":"https://example.com/image.png"}]}`), Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}}, nil
+	})
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
+	assert.Zero(t, billing.refunds)
+	var stored model.Task
+	require.NoError(t, db.Where("task_id = ?", outcome.Task.TaskID).First(&stored).Error)
+	assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), stored.Status)
+	assert.Equal(t, 600, stored.Quota)
+}
+
+func TestCompletedInlineImageSurvivesAccountingStorageFailure(t *testing.T) {
+	for _, canInsert := range []bool{true, false} {
+		t.Run(fmt.Sprintf("task_storage=%t", canInsert), func(t *testing.T) {
+			events := []string{}
+			db := setupTaskSubmissionDatabase(t, canInsert, &events)
+			billing := &taskSubmissionTestBilling{events: &events, settleErr: errors.New("settlement unavailable")}
+			c := taskSubmissionTestContext()
+			c.Set(pluginruntime.ContextKeyPinnedEndpoint, pluginruntime.PinnedEndpoint{Protocol: pluginruntime.ProtocolOpenAIImage})
+			body := []byte(`{"data":[{"url":"https://example.com/image.png"}]}`)
+			outcome, taskErr := executeTaskSubmissionWith(c, taskSubmissionRelayInfo(billing), func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return &relay.TaskSubmitResult{Platform: "plugin", Quota: 600, TaskData: body, Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}}, nil
+			})
+			require.Nil(t, taskErr)
+			require.NotNil(t, outcome)
+			assert.JSONEq(t, string(body), string(outcome.Task.Data))
+			assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
+			assert.Zero(t, billing.refunds)
+			if canInsert {
+				var stored model.Task
+				require.NoError(t, db.Where("task_id = ?", outcome.Task.TaskID).First(&stored).Error)
+				assert.Equal(t, service.TaskBillingStatePending, stored.PrivateData.BillingState)
+				assert.Equal(t, 600, stored.PrivateData.ActualQuota)
+				assert.NotEmpty(t, stored.PrivateData.BillingError)
+				assert.Empty(t, stored.Data)
+			}
+		})
+	}
+}
+
+func TestExecuteTaskSubmissionRefundsUnfinishedTaskWhenFinalReserveFails(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		reserveErr error
@@ -1115,7 +1167,7 @@ func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {
 			c := taskSubmissionTestContext()
 			info := taskSubmissionRelayInfo(billing)
 			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
-				return &relay.TaskSubmitResult{Platform: "plugin", Quota: 600, Immediate: &relaycommon.TaskInfo{Status: "SUCCESS"}}, nil
+				return &relay.TaskSubmitResult{Platform: "plugin", Quota: 600}, nil
 			})
 			require.Nil(t, outcome)
 			require.NotNil(t, taskErr)

@@ -360,6 +360,9 @@ func IsAsyncImageExpired(task *model.Task) bool {
 		return true
 	}
 	for _, asset := range assets {
+		if asset.DeferredDownload {
+			continue
+		}
 		if _, err := os.Stat(asset.LocalPath); err != nil {
 			return true
 		}
@@ -396,19 +399,34 @@ func StoreAsyncImageResults(task *model.Task, proxy string, resp dto.ImageRespon
 	}()
 	var first model.TaskPrivateData
 	for _, item := range resp.Data {
-		ref := strings.TrimSpace(item.Url)
-		if ref == "" {
-			ref = strings.TrimSpace(item.B64Json)
-		}
-		if ref == "" {
+		inline, source := strings.TrimSpace(item.B64Json), strings.TrimSpace(item.Url)
+		if inline == "" && source == "" {
 			continue
 		}
 		stored := &model.Task{TaskID: task.TaskID}
 		if len(assets) > 0 {
 			stored.TaskID += "-" + strconv.Itoa(len(assets))
 		}
-		if err := StoreAsyncImageResult(stored, proxy, ref); err != nil {
-			return fmt.Errorf("store image %d failed: %w", len(assets), err)
+		var err error
+		if inline != "" {
+			err = StoreAsyncImageResult(stored, proxy, inline)
+		}
+		if source != "" && (inline == "" || err != nil) {
+			err = StoreAsyncImageResult(stored, proxy, source)
+		}
+		deferred := false
+		if err != nil {
+			if !canDeferImageDownload(source, err) {
+				return fmt.Errorf("store image %d failed: %w", len(assets), err)
+			}
+			// The provider returned a completed image URL. Retain its owner,
+			// expiry and original reference while the CDN is unavailable.
+			now := time.Now()
+			stored.PrivateData = model.TaskPrivateData{
+				AssetType: AsyncImageAssetType, SourceURL: source, LocalPath: filepath.Join(GetAsyncImageStoragePath(), stored.TaskID+".image"),
+				StoredAt: now.Unix(), ExpiresAt: now.Add(GetAsyncImageRetention()).Unix(), ResultURL: BuildAsyncImageContentURL(task.TaskID),
+			}
+			deferred = true
 		}
 		if len(assets) == 0 {
 			first = stored.PrivateData
@@ -416,7 +434,7 @@ func StoreAsyncImageResults(task *model.Task, proxy string, resp dto.ImageRespon
 		assets = append(assets, model.AsyncImageAsset{
 			LocalPath: stored.PrivateData.LocalPath, MimeType: stored.PrivateData.MimeType,
 			FileSize: stored.PrivateData.FileSize, SourceURL: stored.PrivateData.SourceURL,
-			RevisedPrompt: item.RevisedPrompt,
+			DeferredDownload: deferred, RevisedPrompt: item.RevisedPrompt,
 		})
 	}
 	if len(assets) == 0 {
@@ -723,7 +741,7 @@ func downloadAsyncImageBytes(assetURL string, proxy string) (string, []byte, err
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", nil, fmt.Errorf("download image failed with status %d", resp.StatusCode)
+		return "", nil, imageDownloadHTTPStatus(resp.StatusCode)
 	}
 
 	maxBytes := int64(constant.MaxFileDownloadMB*1024*1024) + 1
@@ -735,15 +753,12 @@ func downloadAsyncImageBytes(assetURL string, proxy string) (string, []byte, err
 		return "", nil, fmt.Errorf("image size exceeds maximum allowed size")
 	}
 
-	mimeType := normalizeMimeType(resp.Header.Get("Content-Type"))
-	if mimeType == "" || mimeType == "application/octet-stream" {
-		mimeType = normalizeMimeType(http.DetectContentType(data))
+	mimeType, err := downloadedImageMIME(data, resp.Header.Get("Content-Type"))
+	if err != nil {
+		return "", nil, err
 	}
 	if mimeType == "image/svg+xml" {
 		return "", nil, fmt.Errorf("svg image content is not supported")
-	}
-	if !strings.HasPrefix(mimeType, "image/") {
-		return "", nil, fmt.Errorf("invalid image content type: %s", mimeType)
 	}
 	return mimeType, data, nil
 }

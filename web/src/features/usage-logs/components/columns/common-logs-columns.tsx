@@ -403,7 +403,11 @@ export function useCommonLogsColumns(
                 {formatTimestampToDate(timestamp)}
               </span>
               <StatusBadge
-                label={t(config.label)}
+                label={
+                  log.taskRefund
+                    ? t('Failed · fully refunded')
+                    : t(config.label)
+                }
                 variant={config.color as StatusBadgeProps['variant']}
                 size='sm'
                 copyable={false}
@@ -839,6 +843,19 @@ export function useCommonLogsColumns(
           if (!isDisplayableLogType(log.type)) return null
 
           const quota = row.getValue('quota') as number
+          if (log.taskRefund) {
+            return (
+              <StatusBadge
+                type='badge'
+                variant='green'
+                copyable={false}
+                className='whitespace-nowrap tabular-nums'
+                label={t('Pre-charge refunded · {{amount}}', {
+                  amount: formatLogQuota(log.taskRefund.quota),
+                })}
+              />
+            )
+          }
           const other = parseLogOther(log.other)
           return (
             <LogCostDisplay
