@@ -3,6 +3,7 @@ package common
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -82,4 +83,52 @@ func GetJsonType(data RawMessage) string {
 // JsonRawMessageToString returns JSON strings as their decoded value and other JSON values as raw text.
 func JsonRawMessageToString(data RawMessage) string {
 	return kitutil.JsonRawMessageToString(data)
+}
+
+// CanonicalJSON normalizes object order, whitespace and string escaping while preserving number literals.
+func CanonicalJSON(raw []byte) ([]byte, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil, errors.New("empty JSON")
+	}
+	switch raw[0] {
+	case '{':
+		var values map[string]RawMessage
+		if err := Unmarshal(raw, &values); err != nil {
+			return nil, err
+		}
+		for key, value := range values {
+			encoded, err := CanonicalJSON(value)
+			if err != nil {
+				return nil, err
+			}
+			values[key] = encoded
+		}
+		return Marshal(values)
+	case '[':
+		var values []RawMessage
+		if err := Unmarshal(raw, &values); err != nil {
+			return nil, err
+		}
+		for i, value := range values {
+			encoded, err := CanonicalJSON(value)
+			if err != nil {
+				return nil, err
+			}
+			values[i] = encoded
+		}
+		return Marshal(values)
+	case '"':
+		var value string
+		if err := Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		return Marshal(value)
+	default:
+		var validated RawMessage
+		if err := Unmarshal(raw, &validated); err != nil {
+			return nil, err
+		}
+		return validated, nil // Preserve integer precision and explicit 0/false.
+	}
 }

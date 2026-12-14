@@ -1,4 +1,5 @@
-// Updated 2026-11-18 against gateway plugins and canvas video catalog revision 92. Availability remains API-key dependent.
+// Public model IDs and request contracts. Availability depends on the API key.
+import { decemberVideoGroups } from './december-models'
 import type { ContractParameter } from './contract-parameters'
 
 export type VideoParameter = ContractParameter
@@ -43,6 +44,7 @@ export const videoCommonParameters: VideoParameter[] = [
 ]
 
 export const videoGroups: VideoGroup[] = [
+  ...decemberVideoGroups,
   {
     id: 'video-301010-sss',
     title: '全能视频2.5-301010-sss',

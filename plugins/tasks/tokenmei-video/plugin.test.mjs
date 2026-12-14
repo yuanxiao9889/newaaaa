@@ -37,25 +37,58 @@ for (const size of ['480', '720']) {
   });
 }
 
-test('the shared 720p model keeps its client identity and uses the selected channel mapping', () => {
-  const sharedModel = '全能视频2.5-301010-720-聚合';
-  assert.ok(api.meta.models.includes(sharedModel));
-  const input = { ...request, model: sharedModel, videos: ['https://media.example/v'] };
-  const decodeShared = body => api.protocols.openai_video.decodeRequest({
-    operation: 'create', model: sharedModel, body: { kind: 'json', value: body },
+for (const [sharedModel, upstreamModel] of [
+  ['全能视频2.5-301010-720-聚合', 'seedance2.5-720p-Pro-mo'],
+  ['全能视频2.5-30-720', 'Seedance2.5-JmTT-超强稳定'],
+  ['全能视频2.5-30-720', 'seedance2.5-720p-SvipTT'],
+]) {
+  test(sharedModel + ' keeps its client identity when mapped to ' + upstreamModel, () => {
+    assert.ok(api.meta.models.includes(sharedModel));
+    const input = { ...request, model: sharedModel, videos: ['https://media.example/v'] };
+    const decodeShared = body => api.protocols.openai_video.decodeRequest({
+      operation: 'create', model: sharedModel, body: { kind: 'json', value: body },
+    });
+    const intent = decodeShared(input);
+    assert.equal(intent.model, sharedModel);
+    assert.equal(intent.action, 'image_to_video');
+    const driver = { ...ctx, model: sharedModel, upstreamModel, requestBody: intent.requestBody };
+    assert.deepEqual(api.buildSubmitRequest(driver).body, {
+      model: driver.upstreamModel, prompt: input.prompt, duration: 5, ratio: '9:16',
+      resolution: '720p', reference_videos: input.videos,
+    });
+    assert.deepEqual(api.extractUsage(driver), { seconds: 5, resolution: '720p' });
+    for (const resolution of ['480p', '1080p']) {
+      assert.throws(() => decodeShared({ ...input, resolution }), /Resolution must be 720p/);
+    }
   });
-  const intent = decodeShared(input);
-  assert.equal(intent.model, sharedModel);
-  assert.equal(intent.action, 'image_to_video');
-  const driver = { ...ctx, model: sharedModel, upstreamModel: 'seedance2.5-720p-Pro-mo', requestBody: intent.requestBody };
-  assert.deepEqual(api.buildSubmitRequest(driver).body, {
-    model: driver.upstreamModel, prompt: input.prompt, duration: 5, ratio: '9:16',
-    resolution: '720p', reference_videos: input.videos,
-  });
-  assert.deepEqual(api.extractUsage(driver), { seconds: 5, resolution: '720p' });
-  for (const resolution of ['480p', '1080p']) {
-    assert.throws(() => decodeShared({ ...input, resolution }), /Resolution must be 720p/);
+}
+
+test('SvipTT accepts short 720p clips without changing other channel limits', () => {
+  const model = '全能视频2.5-30-720';
+  const upstreamModel = 'seedance2.5-720p-SvipTT';
+  const image = 'https://media.example/image';
+  const decodeClip = fields => api.protocols.openai_video.decodeRequest({
+    operation: 'create', model, body: { kind: 'json', value: { model, prompt: 'A scene', ...fields } },
+  }).requestBody;
+  for (const fields of [{ duration: 4 }, { seconds: '4', images: Array(9).fill(image) }, { duration: 30 }]) {
+    const driver = { ...ctx, model, upstreamModel, requestBody: decodeClip(fields) };
+    const seconds = fields.duration ?? 4;
+    const built = api.buildSubmitRequest(driver);
+    assert.equal(built.body.model, upstreamModel);
+    assert.equal(built.body.duration, seconds);
+    assert.deepEqual(api.extractUsage(driver), { seconds, resolution: '720p' });
+    const parsed = api.parseSubmitResponse(driver, { statusCode: 200, body: { id: 'video_fixture', status: 'queued' } });
+    assert.equal(parsed.taskData.seconds, String(seconds));
   }
+  assert.equal(decodeClip({}).duration, 5);
+  for (const fields of [{ duration: 3 }, { duration: 31 }, { duration: 4.5 }, { duration: 4, seconds: 5 },
+    { duration: 4, images: Array(10).fill(image) }, { duration: 4, reference_videos: [image] },
+    { duration: 4, audios: [image] }]) {
+    assert.throws(() => decodeClip(fields));
+  }
+  const legacy = { ...ctx, model, upstreamModel: 'Seedance2.5-JmTT-超强稳定', requestBody: decodeClip({ duration: 4 }) };
+  assert.throws(() => api.extractUsage(legacy), /5 to 30/);
+  assert.throws(() => api.buildSubmitRequest(legacy), /5 to 30/);
 });
 
 for (const resolution of ['480p', '720p', '1080p']) {

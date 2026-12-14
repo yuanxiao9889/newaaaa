@@ -1,5 +1,6 @@
 // New API Task Plugin API v1. Standalone source; no dependencies or embedded keys.
-const MODELS = ["全能视频2.5-301010-720-聚合"];
+const PROMO_MODEL = "活动seedanco2.5-720";
+const MODELS = ["全能视频2.5-301010-720-聚合", PROMO_MODEL];
 const MEDIA = {
   images: ["images", "image", "image_url", "image_urls", "reference_image_urls", "referenceImages", "reference_images", "imageUrls"],
   videos: ["videos", "video", "video_url", "video_urls", "reference_video_urls", "referenceVideos", "reference_videos", "videoUrls", "video_refs", "reference_video", "reference_video_url"],
@@ -9,7 +10,7 @@ const MAX_REFS = { images: 30, videos: 10, audios: 10 };
 const RATIOS = ["16:9", "9:16", "4:3", "1:1", "3:4", "21:9"];
 export const meta = {
   apiVersion: 1, key: "v6k-seedance25-reference", name: "V6K Seedance 2.5 Video Reference",
-  version: "1.0.0", author: { name: "OOpii" },
+  version: "1.1.0", author: { name: "OOpii" },
   description: { en: "V6K Seedance 2.5 generation with video references", zh: "支持参考视频的 V6K Seedance 2.5 视频生成" },
   website: "https://www.v6k.top/docs", baseUrl: "https://www.v6k.top",
   // Do not claim channelTypes: type 1 is owned by the factory Sora plugin.
@@ -57,6 +58,7 @@ function normalize(req, model) {
   if (typeof req.prompt !== "string" || !req.prompt.trim()) throw new Error("prompt is required");
   // Keep the shared 720p model identity and ratio; use the documented duration default.
   const count = duration(req.seconds === undefined ? (req.duration === undefined ? 5 : req.duration) : req.seconds);
+  if (model === PROMO_MODEL && count < 5) throw new Error("Promotional video duration must be 5 to 30 seconds");
   if (req.duration !== undefined && duration(req.duration) !== count) throw new Error("Conflicting seconds/duration");
   const ratio = alias(req.aspect_ratio, req.ratio, "aspect_ratio/ratio") || "16:9";
   if (!RATIOS.includes(ratio)) throw new Error("Unsupported aspect ratio");

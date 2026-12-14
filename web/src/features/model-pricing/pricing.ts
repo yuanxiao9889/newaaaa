@@ -19,7 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { t } from 'i18next'
 
 import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
-import { splitPluginBillingExprKey } from '@/features/pricing/lib/plugin-pricing'
+import {
+  splitPluginBillingExprKey,
+  withPluginPricing,
+} from '@/features/pricing/lib/plugin-pricing'
 import type { PricingModel } from '@/features/pricing/types'
 import {
   usesTaskModelPricing,
@@ -84,7 +87,7 @@ export function modelPricingDisplay(
     configuredUnit === 'second' || configuredUnit === 'request'
       ? configuredUnit
       : undefined
-  return {
+  const model: PricingModel = {
     id: 0,
     model_name: entry.model_name,
     enable_groups: [],
@@ -138,6 +141,22 @@ export function modelPricingDisplay(
       ? entry.usage_schema
       : undefined,
   }
+  if (model.billing_mode === 'tiered_expr' && model.billing_expr) return model
+
+  const providers = entry.plugin_variants?.filter((variant) => !variant.stale)
+  if (!providers?.some((variant) => variant.compatible && variant.effective)) {
+    return model
+  }
+  const variants = providers.map((variant) => ({
+    plugin_key: variant.plugin_key,
+    plugin_name: variant.plugin_name,
+    icon: variant.icon,
+    billing_expr: variant.compatible ? variant.effective : '',
+    billing_usage_schema: variant.usage_schema,
+    billing_usage_examples: variant.usage_examples,
+  }))
+  if (variants.length === 1) return withPluginPricing(model, variants[0])
+  return { ...model, billing_plugin_variants: variants }
 }
 
 export const pricingFieldMap = {

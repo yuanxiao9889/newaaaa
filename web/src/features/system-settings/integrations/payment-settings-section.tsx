@@ -121,6 +121,7 @@ const paymentSchema = z.object({
       })
     }
   }),
+  AllowCustomAmount: z.boolean(),
   AmountOptions: z.string().superRefine((value, ctx) => {
     const error = getJsonError(value, (parsed) => Array.isArray(parsed))
     if (error) {
@@ -542,6 +543,13 @@ export function PaymentSettingsSection({
       normalizeJsonForComparison(initial.PayMethods)
     ) {
       updates.push({ key: 'PayMethods', value: sanitized.PayMethods })
+    }
+
+    if (values.AllowCustomAmount !== initialRef.current.AllowCustomAmount) {
+      updates.push({
+        key: 'payment_setting.allow_custom_amount',
+        value: values.AllowCustomAmount,
+      })
     }
 
     if (
@@ -1012,6 +1020,24 @@ export function PaymentSettingsSection({
                       </FormDescription>
                       <FormMessage />
                     </FormItem>
+                  )}
+                />
+
+                <FormField
+                  control={form.control}
+                  name='AllowCustomAmount'
+                  render={({ field }) => (
+                    <SettingsSwitchItem>
+                      <SettingsSwitchContent>
+                        <FormLabel>{t('Custom Amount')}</FormLabel>
+                      </SettingsSwitchContent>
+                      <FormControl>
+                        <Switch
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                    </SettingsSwitchItem>
                   )}
                 />
 

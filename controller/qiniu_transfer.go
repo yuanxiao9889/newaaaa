@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -102,6 +104,10 @@ func CompleteQiniuReferenceChunk(c *gin.Context) {
 		return
 	}
 	result, err := service.ReferenceUploads.ImportQiniuChunk(c.Request.Context(), claim)
+	if errors.Is(err, service.ErrReferenceDownload) {
+		logger.LogWarn(c, common.LogText("Qiniu reference chunk confirmation failed: user=%d upload=%s chunk=%d error=%q",
+			claim.UserID, claim.UploadID, claim.ChunkIndex, err.Error()))
+	}
 	writeResumableReference(c, result, err)
 }
 

@@ -12,6 +12,19 @@ function decode(refs) {
   return plugin.protocols.openai_video.decodeRequest({ model, operation: 'create', body: { kind: 'json', value } });
 }
 
+test('promo model keeps its own ID and accepts 5–30 seconds', () => {
+  const promo = '活动seedanco2.5-720';
+  assert.ok(plugin.meta.models.includes(promo));
+  const build = seconds => plugin.buildSubmitRequest({ ...channel, model: promo, upstreamModel: promo,
+    requestBody: { model: promo, prompt: 'Ocean waves', seconds } });
+  for (const seconds of [5, 30]) {
+    assert.deepEqual(build(seconds).body, { model: promo, prompt: 'Ocean waves', seconds, ratio: '16:9', resolution: '720p' });
+  }
+  assert.throws(() => build(4), /5 to 30/);
+  assert.throws(() => build(31), /4 to 30/);
+  assert.equal(decode({ seconds: 4 }).requestBody.duration, 4);
+});
+
 test('video-only requests are reference tasks and forward URLs in order under the mapped model', () => {
   const videos = ['https://media.example/first.mp4', 'https://media.example/second.mp4'];
   for (const refs of [{ videos }, { reference_video_urls: videos }, { reference_video: videos[0] }]) {

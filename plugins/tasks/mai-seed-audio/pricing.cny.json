@@ -1,0 +1,4 @@
+{
+  "mai-seed-audio::seed-tts-3.0": "tier(\"tts\", u(\"thousand_characters\") * 0.12)",
+  "mai-seed-audio::seed-audio-1.5": "u(\"has_video\") == true ? tier(\"with_video\", u(\"seconds\") * 0.08) : tier(\"without_video\", u(\"seconds\") * 0.013)"
+}

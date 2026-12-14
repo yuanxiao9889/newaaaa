@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -57,7 +58,7 @@ type QiniuUploadGrant struct {
 
 // A missing cloud chunk is recoverable; an expired local session is not.
 // Keep the two distinct so a stale session can never issue a new upload grant.
-var errQiniuChunkMissing = fmt.Errorf("%w: cloud chunk missing", ErrReferenceDownload)
+var ErrQiniuChunkMissing = fmt.Errorf("%w: cloud chunk missing", ErrReferenceDownload)
 
 // Native upload needs no edge or CDN. Only advertise the supported Guangdong
 // HTTPS endpoint, and keep this optional third route disabled until configured.
@@ -125,20 +126,30 @@ func (s *ReferenceUploadStore) ImportQiniuChunk(ctx context.Context, claim Trans
 	}
 	response, err := s.client.Do(req)
 	if err != nil {
-		return result, ErrReferenceDownload
+		// Transport errors can contain the signed object URL.
+		return result, fmt.Errorf("%w: storage request failed", ErrReferenceDownload)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == 404 || response.StatusCode == 612 {
-		return result, errQiniuChunkMissing
+		return result, fmt.Errorf("%w: storage HTTP %d", ErrQiniuChunkMissing, response.StatusCode)
 	}
 	if response.StatusCode != 200 {
-		return result, ErrReferenceDownload
+		return result, fmt.Errorf("%w: storage HTTP %d", ErrReferenceDownload, response.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, claim.Size+1))
-	if err != nil || int64(len(data)) != claim.Size {
-		return result, ErrReferenceDownload
+	if err != nil {
+		return result, fmt.Errorf("%w: storage body read failed after %d bytes", ErrReferenceDownload, len(data))
 	}
-	return s.WriteResumableChunk(claim.UserID, claim.UploadID, claim.ChunkIndex, claim.ChunkSHA256, bytes.NewReader(data))
+	if int64(len(data)) != claim.Size {
+		return result, fmt.Errorf("%w: received %d bytes, expected %d", ErrReferenceDownload, len(data), claim.Size)
+	}
+	result, err = s.WriteResumableChunk(claim.UserID, claim.UploadID, claim.ChunkIndex, claim.ChunkSHA256, bytes.NewReader(data))
+	if errors.Is(err, errReferenceChunkDigestMismatch) {
+		// Only the cloud copy failed verification. The original chunk may
+		// still be uploaded through the relay into this session.
+		return result, fmt.Errorf("%w: storage chunk SHA-256 mismatch", ErrReferenceDownload)
+	}
+	return result, err
 }
 
 func (s *ReferenceUploadStore) AuthorizeQiniuUpload(ctx context.Context, claim TransferDownloadClaim) (QiniuUploadGrant, bool, error) {
@@ -146,7 +157,7 @@ func (s *ReferenceUploadStore) AuthorizeQiniuUpload(ctx context.Context, claim T
 	if err == nil {
 		return QiniuUploadGrant{}, true, nil
 	}
-	if err != errQiniuChunkMissing {
+	if !errors.Is(err, ErrQiniuChunkMissing) {
 		return QiniuUploadGrant{}, false, err
 	}
 	grant, err := s.qiniuGrant(claim.ObjectKey, claim.Size, claim.ChunkSHA256)

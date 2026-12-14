@@ -405,6 +405,9 @@ export const oopiiModelGroups: Record<
   OopiiCatalogModel[]
 > = {
   text: [
+    ...['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2'].map(id => ({ id, owner: 'Anthropic', endpoints: ['anthropic', 'openai'] })),
+    ...['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon-c', 'gemini-4-hydrogen-c', 'gemini-4-argon-c', 'gemini-4-neon-c'].map(id => ({ id, owner: 'Google', endpoints: ['gemini', 'openai'] })),
+    ...['doubao-seed-2-1-lite-260915', 'doubao-seed-2-1-turbo-260628', 'doubao-seed-2-1-pro-260915'].map(id => ({ id, owner: 'ByteDance', endpoints: ['openai'] })),
     {
       id: 'claude-fable-5',
       owner: 'Anthropic',
@@ -552,6 +555,7 @@ export const oopiiModelGroups: Record<
     },
   ],
   audio: [
+    ...['seed-tts-3.0', 'seed-audio-1.5'].map(id => ({ id, owner: 'ByteDance', endpoints: ['/mai-seed-audio/v1/audio/generations'] })),
     {
       id: 'suno_music',
       owner: 'Suno',
@@ -569,6 +573,7 @@ export const oopiiModelGroups: Record<
     },
   ],
   image: [
+    ...['seedream-5.5-官', 'seedream-5.5（官4K）'].map(id => ({ id, owner: 'ByteDance', endpoints: ['/v1/images/generations', '/v1/images/edits'] })),
     {
       id: 'dou-5-5',
       owner: 'ByteDance',

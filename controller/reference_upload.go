@@ -158,5 +158,11 @@ func referenceUploadError(c *gin.Context, err error) {
 	c.Set("reference_upload_error_code", code)
 	c.Set("reference_upload_error_message", message)
 	c.Header("Cache-Control", "no-store")
-	c.JSON(status, gin.H{"error": gin.H{"code": code, "message": message, "type": "reference_upload_error", "scope": "origin"}})
+	detail := gin.H{"code": code, "message": message, "type": "reference_upload_error", "scope": "origin"}
+	if errors.Is(err, service.ErrQiniuChunkMissing) {
+		// Preserve the legacy error contract for clients that retry completion.
+		detail["reason"] = "reference_chunk_missing"
+		c.Set("reference_chunk_missing", true)
+	}
+	c.JSON(status, gin.H{"error": detail})
 }

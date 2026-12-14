@@ -155,21 +155,22 @@ type TaskPrivateData struct {
 	SourceURL   string            `json:"source_url,omitempty"`
 	ImageAssets []AsyncImageAsset `json:"image_assets,omitempty"`
 
-	InternalAsync      bool                     `json:"internal_async,omitempty"`
-	RequestBodyPath    string                   `json:"request_body_path,omitempty"`
-	RequestContentType string                   `json:"request_content_type,omitempty"`
-	RequestBodySize    int64                    `json:"request_body_size,omitempty"`
-	RequestMethod      string                   `json:"request_method,omitempty"`
-	RequestPath        string                   `json:"request_path,omitempty"`
-	RequestQuery       string                   `json:"request_query,omitempty"`
-	RequestRelayFormat string                   `json:"request_relay_format,omitempty"`
-	WorkerAttempts     int                      `json:"worker_attempts,omitempty"`
-	WorkerHeartbeatAt  int64                    `json:"worker_heartbeat_at,omitempty"`
-	ChannelRetryPath   []string                 `json:"channel_retry_path,omitempty"`
-	ImageRetry         *AsyncImageRetryState    `json:"image_retry,omitempty"`
-	PluginImage        *AsyncPluginImageState   `json:"plugin_image,omitempty"`
-	VideoRetry         *VideoTaskRetryState     `json:"video_retry,omitempty"`
-	AutoSwitch         *ChannelAutoSwitchTicket `json:"auto_switch,omitempty"`
+	InternalAsync         bool                     `json:"internal_async,omitempty"`
+	ImageBillingInputPath string                   `json:"image_billing_input_path,omitempty"`
+	RequestBodyPath       string                   `json:"request_body_path,omitempty"`
+	RequestContentType    string                   `json:"request_content_type,omitempty"`
+	RequestBodySize       int64                    `json:"request_body_size,omitempty"`
+	RequestMethod         string                   `json:"request_method,omitempty"`
+	RequestPath           string                   `json:"request_path,omitempty"`
+	RequestQuery          string                   `json:"request_query,omitempty"`
+	RequestRelayFormat    string                   `json:"request_relay_format,omitempty"`
+	WorkerAttempts        int                      `json:"worker_attempts,omitempty"`
+	WorkerHeartbeatAt     int64                    `json:"worker_heartbeat_at,omitempty"`
+	ChannelRetryPath      []string                 `json:"channel_retry_path,omitempty"`
+	ImageRetry            *AsyncImageRetryState    `json:"image_retry,omitempty"`
+	PluginImage           *AsyncPluginImageState   `json:"plugin_image,omitempty"`
+	VideoRetry            *VideoTaskRetryState     `json:"video_retry,omitempty"`
+	AutoSwitch            *ChannelAutoSwitchTicket `json:"auto_switch,omitempty"`
 
 	BillingState        string                    `json:"billing_state,omitempty"`
 	UsageAccountingMode string                    `json:"usage_accounting_mode,omitempty"`

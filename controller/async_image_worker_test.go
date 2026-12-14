@@ -37,6 +37,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
@@ -52,6 +53,32 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestGeminiAsyncImageMarkdownResults(t *testing.T) {
+	task := &model.Task{Action: constant.TaskActionGeminiImage}
+	response, err := parseInternalAsyncImageResponse(task, []byte(`{"candidates":[
+		{"content":{"parts":[
+			{"thought":true,"text":"![preview](data:image/png;base64,AAAA)"},
+			{"text":"First ![one](data:image/jpeg;base64,YQ==) then ![two](data:image/png;base64,Yg==)"}
+		]}},
+		{"content":{"parts":[
+			{"text":"![duplicate](data:image/jpeg;base64,Yw==)"},
+			{"inlineData":{"mimeType":"image/jpeg","data":"Yw=="}},
+			{"fileData":{"mimeType":"image/png","fileUri":"https://example.com/result.png"}}
+		]}}
+	]}`))
+	require.NoError(t, err)
+	assert.Equal(t, kitdto.ImageDataList{
+		{B64Json: "data:image/jpeg;base64,YQ=="}, {B64Json: "data:image/png;base64,Yg=="},
+		{B64Json: "data:image/jpeg;base64,Yw=="}, {Url: "https://example.com/result.png"},
+	}, response.Data)
+
+	_, err = parseInternalAsyncImageResponse(task, []byte(`{"candidates":[{"content":{"parts":[
+		{"thought":true,"text":"![preview](data:image/png;base64,AAAA)"},
+		{"text":"![external](https://example.com/image.png) ![other](data:text/plain;base64,YQ==) ![empty](data:image/png;base64,) [link](data:image/png;base64,YQ==)"}
+	]}}]}`))
+	require.EqualError(t, err, "gemini response returned no image result")
+}
 
 func TestAsyncImageMultipleResults(t *testing.T) {
 	require.NoError(t, i18n.Init())
@@ -991,6 +1018,9 @@ func TestImageAdapterChannelUpdateValidatesEffectiveSettings(t *testing.T) {
 	}
 }
 
+const channel276Usage = `{"input_tokens":1548,"output_tokens":3336,"input_tokens_details":{"text_tokens":40,"image_tokens":1508},"output_tokens_details":{"image_tokens":3336}}`
+const channel276Price = `tier("base", p * 17.5 + c * 105 + cr * 7 + img * 28)`
+
 // Exercise the production adoption -> durable reload -> image store -> billing
 // chain with an already reserved balance and a real HTTP upstream.
 func TestNativeAsyncImageFinalBilling(t *testing.T) {
@@ -1015,6 +1045,7 @@ func TestNativeAsyncImageFinalBilling(t *testing.T) {
 		configured  bool
 		usage       string
 		contentOnly bool
+		expression  string
 		retry       bool
 		perCall     bool
 		wantQuota   int
@@ -1029,6 +1060,9 @@ func TestNativeAsyncImageFinalBilling(t *testing.T) {
 		{name: "configured_adapter_string_failure", status: "broken", configured: true},
 		{name: "configured_usage_refund", status: "done", configured: true, wantSuccess: true, usage: imageUsage, wantQuota: 6690, wantInput: 100, wantOutput: 200},
 		{name: "configured_usage_content_download", status: "done", configured: true, contentOnly: true, wantSuccess: true, usage: imageUsage, wantQuota: 6690, wantInput: 100, wantOutput: 200},
+		{name: "channel276_first_success", status: "done", configured: true, wantSuccess: true, expression: channel276Price, usage: channel276Usage, fallback: common.GetPointer(210), wantQuota: 196602, wantInput: 1548, wantOutput: 3336},
+		{name: "channel276_retry_success", status: "done", configured: true, retry: true, wantSuccess: true, expression: channel276Price, usage: channel276Usage, fallback: common.GetPointer(210), wantQuota: 196602, wantInput: 1548, wantOutput: 3336},
+		{name: "retry_request_pricing", status: "done", configured: true, retry: true, wantSuccess: true, expression: channel276Price + ` * (param("quality") == "high" && header("x-price") == "double" ? 2 : 1)`, usage: channel276Usage, wantQuota: 393204, wantInput: 1548, wantOutput: 3336},
 		{name: "retry_resume_usage", status: "done", configured: true, retry: true, wantSuccess: true, usage: imageUsage, wantQuota: 6690, wantInput: 100, wantOutput: 200},
 		{name: "native_usage_extra_charge", status: "succeeded", wantSuccess: true, usage: `{"prompt_tokens":100,"completion_tokens":30000,"total_tokens":30100}`, wantQuota: 900600, wantInput: 100, wantOutput: 30000},
 		{name: "usage_saturation_is_audited", status: "done", configured: true, wantSuccess: true, usage: `{"input_tokens":100,"output_tokens":100000000}`, wantQuota: 2147483647, wantInput: 100, wantOutput: 100000000},
@@ -1131,6 +1165,10 @@ func TestNativeAsyncImageFinalBilling(t *testing.T) {
 			info := &relaycommon.RelayInfo{UserId: 61, TokenId: 62, UsingGroup: "default", OriginModelName: modelName, FinalPreConsumedQuota: 150000, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 63}}
 			info.PriceData.ModelRatio = 6
 			info.ImageTokenFallbackQuota = tc.fallback
+			if tc.expression != "" {
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: tc.expression, ExprHash: billingexpr.ExprHashString(tc.expression), QuotaPerUnit: 500000, GroupRatio: 1}
+				info.BillingRequestInput = &billingexpr.RequestInput{Body: []byte(`{"quality":"high"}`), Headers: map[string]string{"X-Price": "double"}}
+			}
 			info.PriceData.ModelPrice = -1
 			info.PriceData.GroupRatioInfo.GroupRatio = 1
 			if tc.perCall {
@@ -1992,6 +2030,10 @@ func TestAsyncImageRetry(t *testing.T) {
 					fmt.Fprintf(w, `{"status":%q,"error":%s}`, status, tc.failure)
 					return
 				}
+				if tc.name == "mapped native failover" {
+					fmt.Fprintf(w, `{"status":"completed","data":[{"b64_json":%q}],"usage":%s}`, base64.StdEncoding.EncodeToString(imageBytes.Bytes()), channel276Usage)
+					return
+				}
 				fmt.Fprintf(w, `{"status":"completed","data":[{"b64_json":%q}]}`, base64.StdEncoding.EncodeToString(imageBytes.Bytes()))
 			}))
 			defer upstream.Close()
@@ -2061,6 +2103,9 @@ func TestAsyncImageRetry(t *testing.T) {
 				require.NotNil(t, initialTicket)
 			}
 			info := &relaycommon.RelayInfo{UserId: 61, TokenId: 62, UsingGroup: "default", OriginModelName: "custom-image-alias", FinalPreConsumedQuota: 150000, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 701, UpstreamModelName: "upstream-first"}}
+			if tc.name == "mapped native failover" {
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: channel276Price, ExprHash: billingexpr.ExprHashString(channel276Price), QuotaPerUnit: 500000, GroupRatio: 1}
+			}
 			if tc.channelPolicy {
 				common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AutoSwitchEnabled: true})
 				service.InitializeMediaRetry(c, info)
@@ -2178,8 +2223,13 @@ func TestAsyncImageRetry(t *testing.T) {
 			if tc.success {
 				assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), stored.Status)
 				assert.Equal(t, service.TaskBillingStateSettled, stored.PrivateData.BillingState)
-				assert.Equal(t, 850000, user.Quota)
-				assert.Equal(t, 850000, token.RemainQuota)
+				wantQuota := 150000
+				if tc.name == "mapped native failover" {
+					wantQuota = 196602
+				}
+				assert.Equal(t, wantQuota, stored.Quota)
+				assert.Equal(t, 1000000-wantQuota, user.Quota)
+				assert.Equal(t, 1000000-wantQuota, token.RemainQuota)
 				assert.EqualValues(t, 1, consumes)
 				assert.Equal(t, []string{"701", "809"}, stored.PrivateData.ChannelRetryPath)
 				assert.Equal(t, "upstream-backup", stored.Properties.UpstreamModelName)
@@ -2210,7 +2260,7 @@ func TestAsyncImageRetry(t *testing.T) {
 					assert.True(t, last.ResponseComplete)
 				}
 
-				require.NoError(t, service.ConfirmTaskBillingSettled(context.Background(), &stored, 150000, "duplicate completion"))
+				require.NoError(t, service.ConfirmTaskBillingSettled(context.Background(), &stored, wantQuota, "duplicate completion"))
 			} else {
 				assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), stored.Status)
 				assert.Equal(t, service.TaskBillingStateRefunded, stored.PrivateData.BillingState)

@@ -145,11 +145,20 @@ export function Wallet(props: WalletProps) {
     if (topupInfo && !topupAmountInitializedRef.current) {
       topupAmountInitializedRef.current = true
       const minTopup = getMinTopupAmount(topupInfo)
-      setTopupAmount(minTopup)
+      let initialAmount = minTopup
+      if (topupInfo.allow_custom_amount === false) {
+        const firstPreset = topupInfo.amount_options.find(
+          (value) => value >= minTopup
+        )
+        if (!firstPreset) return
+        initialAmount = firstPreset
+        setSelectedPreset(firstPreset)
+      }
+      setTopupAmount(initialAmount)
 
       // Calculate initial payment amount with default payment type
       const defaultPaymentType = getDefaultPaymentType(topupInfo)
-      calculatePaymentAmount(minTopup, defaultPaymentType)
+      calculatePaymentAmount(initialAmount, defaultPaymentType)
     }
   }, [topupInfo, calculatePaymentAmount])
 

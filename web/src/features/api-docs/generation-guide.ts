@@ -39,7 +39,7 @@ export function buildGenerationMarkdown(
       'This export covers the current text model IDs, image parameters including GIF, Seed Audio, Midjourney and video contracts.'
     ),
     t(
-      'Documentation updated on 2026-11-18 from the software catalog and gateway request contracts. Confirm availability with GET /v1/models using your own API key.'
+      'apiDocs.recent.updated'
     ),
   ]
   lines.push('', `## ${t('Text and multimodal API routes')}`, '')

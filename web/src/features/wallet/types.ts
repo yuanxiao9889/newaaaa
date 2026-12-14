@@ -131,6 +131,7 @@ export interface TopupInfo {
   /** Minimum topup amount for Stripe */
   stripe_min_topup: number
   /** Preset amount options */
+  allow_custom_amount?: boolean
   amount_options: number[]
   /** Discount rates by amount */
   discount: Record<number, number>

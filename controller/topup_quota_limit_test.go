@@ -201,3 +201,40 @@ func TestStripeCreditedQuotaIncludesGroupRatio(t *testing.T) {
 	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"free":0}`))
 	assert.True(t, decimal.NewFromInt(500000).Equal(getStripeCreditedQuota(1, "free")))
 }
+
+func TestPresetOnlyTopUpAmounts(t *testing.T) {
+	payment := operation_setting.GetPaymentSetting()
+	previous := *payment
+	t.Cleanup(func() { *payment = previous })
+	payment.AllowCustomAmount = false
+	payment.AmountOptions = []int{5, 500}
+
+	for _, tc := range []struct {
+		name    string
+		handler gin.HandlerFunc
+		amount  int64
+	}{
+		{"epay custom quote", RequestAmount, 17},
+		{"epay removed tier order", RequestEpay, 1000},
+		{"stripe removed tier quote", RequestStripeAmount, 1000},
+		{"stripe custom order", RequestStripePay, 17},
+		{"waffo custom quote", RequestWaffoAmount, 17},
+		{"pancake removed tier quote", RequestWaffoPancakeAmount, 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			body := fmt.Sprintf(`{"amount":%d,"payment_method":"stripe"}`, tc.amount)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			tc.handler(ctx)
+			assert.JSONEq(t, `{"message":"error","data":"Invalid top-up amount","message_key":"Invalid top-up amount"}`, recorder.Body.String())
+		})
+	}
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	assert.False(t, rejectUnlistedTopUpAmount(ctx, 500))
+	payment.AmountOptions = nil
+	assert.True(t, rejectUnlistedTopUpAmount(ctx, 500))
+	payment.AllowCustomAmount = true
+	assert.False(t, rejectUnlistedTopUpAmount(ctx, 17))
+}

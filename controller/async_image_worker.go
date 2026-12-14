@@ -234,22 +234,32 @@ func executeInternalAsyncImageTask(ctx context.Context, task *model.Task) error 
 		task.PrivateData.UsageDetails = service.BuildTaskUsageDetails(usage)
 		// A provider reporting tokens does not change a per-call price.
 		if bc := task.PrivateData.BillingContext; bc == nil || !bc.PerCallBilling {
-			actualQuota, clamp := service.CalculateTaskQuotaByUsageChecked(task, usage)
+			var actualQuota int
 			tiered := false
-			if retry := task.PrivateData.ImageRetry; bc != nil && bc.TieredSnapshot != nil && retry != nil && retry.SettlementInput != nil {
+			if bc != nil && bc.TieredSnapshot != nil && !bc.TieredSnapshot.TaskUsageBilling && task.PrivateData.RequestRelayFormat != relay.PluginAsyncImageFormat {
 				info := &relaycommon.RelayInfo{}
 				prepareInternalAsyncRelayInfo(task, info)
-				info.BillingRequestInput = retry.SettlementInput
+				if retry := task.PrivateData.ImageRetry; retry != nil {
+					info.BillingRequestInput = retry.SettlementInput
+				}
+				if path := task.PrivateData.ImageBillingInputPath; path != "" {
+					info.BillingRequestInput, err = relay.ReadImageBillingInput(path)
+					if err != nil {
+						return fmt.Errorf("read image billing input: %w", err)
+					}
+				}
 				snap := bc.TieredSnapshot
 				params := service.BuildTieredTokenParams(usage, usage.UsageSemantic == "anthropic", billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash))
 				var result *billingexpr.TieredResult
 				tiered, actualQuota, result = service.TryTieredSettle(info, params)
-				clamp = info.QuotaClamp
+				quotaClamp = info.QuotaClamp
 				if result != nil {
 					snap.EstimatedTier = result.MatchedTier
 				}
 			}
-			quotaClamp = clamp
+			if !tiered {
+				actualQuota, quotaClamp = service.CalculateTaskQuotaByUsageChecked(task, usage)
+			}
 			if !tiered && actualQuota <= 0 && bc != nil && bc.ImageTokenFallbackQuota != nil {
 				actualQuota = *bc.ImageTokenFallbackQuota
 			}
@@ -321,7 +331,7 @@ func runInternalAsyncImageRelay(ctx context.Context, task *model.Task) ([]byte, 
 	var lastChannel *model.Channel
 	var lastCtx *gin.Context
 	var lastProxy string
-	var lastUsage *dto.Usage
+
 	retryPath := make([]string, 0, common.RetryTimes+1)
 	retryDetails := make([]internalAsyncChannelRetryDetail, 0, common.RetryTimes+1)
 	retryParam := &service.RetryParam{
@@ -338,6 +348,7 @@ func runInternalAsyncImageRelay(ctx context.Context, task *model.Task) ([]byte, 
 		if err != nil {
 			return nil, 0, "", nil, err
 		}
+		var lastUsage *dto.Usage
 		if c != nil {
 			defer service.ReleaseAutoSwitchAttempt(c)
 			lastCtx = c
@@ -742,6 +753,7 @@ func geminiImageResponseToOpenAIImageResponse(body []byte) (dto.ImageResponse, e
 		Data:    make([]dto.ImageData, 0, 1),
 	}
 	for _, candidate := range geminiResp.Candidates {
+		start := len(imageResp.Data)
 		for _, part := range candidate.Content.Parts {
 			if part.Thought {
 				continue
@@ -750,6 +762,23 @@ func geminiImageResponseToOpenAIImageResponse(body []byte) (dto.ImageResponse, e
 				imageResp.Data = append(imageResp.Data, dto.ImageData{B64Json: fmt.Sprintf("data:%s;base64,%s", inline.MimeType, inline.Data)})
 			} else if source := service.GeminiImageFileURL(&part); source != "" {
 				imageResp.Data = append(imageResp.Data, dto.ImageData{Url: source})
+			}
+		}
+		// Some Gemini-compatible providers put the result in Markdown instead
+		// of a media part. Prefer the candidate's native images when present.
+		if len(imageResp.Data) > start {
+			continue
+		}
+		for _, part := range candidate.Content.Parts {
+			if part.Thought || part.Text == "" {
+				continue
+			}
+			for _, match := range markdownImage.FindAllStringSubmatch(part.Text, -1) {
+				source := match[1]
+				mediaType, payload, ok := strings.Cut(source, ";base64,")
+				if ok && strings.HasPrefix(mediaType, "data:image/") && len(mediaType) > len("data:image/") && payload != "" {
+					imageResp.Data = append(imageResp.Data, dto.ImageData{B64Json: source})
+				}
 			}
 		}
 	}
@@ -803,7 +832,8 @@ func clearInternalAsyncImageRequestSnapshotFields(task *model.Task) []string {
 	if task == nil {
 		return nil
 	}
-	snapshotPaths := []string{task.PrivateData.RequestBodyPath}
+	snapshotPaths := []string{task.PrivateData.RequestBodyPath, task.PrivateData.ImageBillingInputPath}
+	task.PrivateData.ImageBillingInputPath = ""
 	if plugin := task.PrivateData.PluginImage; plugin != nil {
 		snapshotPaths = append(snapshotPaths, plugin.ResponseBodyPath)
 		plugin.ResponseBodyPath = ""

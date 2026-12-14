@@ -197,7 +197,10 @@ export function useTopupInfo() {
 
       setTopupInfo(processedData)
 
-      if (processedData.amount_options.length > 0) {
+      if (
+        processedData.amount_options.length > 0 ||
+        processedData.allow_custom_amount === false
+      ) {
         const customPresets = mergePresetAmounts(
           processedData.amount_options,
           processedData.discount || {}

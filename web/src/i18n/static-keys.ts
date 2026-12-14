@@ -19,6 +19,18 @@ For commercial licensing, please contact support@quantumnous.com
 // Static translation keys that don't get picked up by the t('...') regex.
 // These cover dynamic labels (e.g. constants, configs) that are passed into t at runtime.
 export const STATIC_I18N_KEYS = [
+  'apiDocs.recent.updated',
+  'apiDocs.recent.wanMedia',
+  'apiDocs.recent.wanMode',
+  'apiDocs.recent.switches',
+  'apiDocs.recent.wanBilling',
+  'apiDocs.recent.wanReserve',
+  'apiDocs.recent.videoInputs',
+  'apiDocs.recent.tts',
+  'apiDocs.recent.dubbing',
+  'apiDocs.recent.audioResult',
+  'apiDocs.recent.seedream',
+  'apiDocs.recent.seedream4k',
   'Channel #{{id}} was not found',
   'Channel #{{id}} does not support automatic switching',
   '{{count}} price options',

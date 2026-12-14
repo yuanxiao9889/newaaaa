@@ -854,7 +854,7 @@ export function ApiDocs() {
                   eyebrow='OOpii'
                   title={t('Current OOpii catalog snapshot')}
                   description={t(
-                    'Documentation updated on 2026-11-18 from the software catalog and gateway request contracts. Confirm availability with GET /v1/models using your own API key.'
+                    'apiDocs.recent.updated'
                   )}
                 />
                 <div className='mt-6 grid gap-6'>
@@ -990,7 +990,7 @@ export function ApiDocs() {
                 </div>
                 <p className='text-muted-foreground mt-4 text-sm leading-6'>
                   {t(
-                    'Documentation updated on 2026-11-18 from the software catalog and gateway request contracts. Confirm availability with GET /v1/models using your own API key.'
+                    'apiDocs.recent.updated'
                   )}
                 </p>
                 <div className='mt-6 space-y-6'>

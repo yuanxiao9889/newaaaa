@@ -668,6 +668,55 @@ it('shows task tier ranges in the schema unit and converts site currency only on
   expect(button).not.toHaveTextContent('1M tokens')
 })
 
+it.each([
+  {
+    name: 'seed-tts-3.0',
+    expression: 'tier("tts", u("thousand_characters") * 0.12)',
+    price: /0\.12/,
+  },
+  {
+    name: 'seed-audio-1.5',
+    expression:
+      'u("has_video") == true ? tier("with_video", u("seconds") * 0.08) : tier("without_video", u("seconds") * 0.013)',
+    price: /0\.013.*0\.08\/s/,
+  },
+])(
+  'shows the provider-only price for $name in the model list',
+  async (test) => {
+    const schema = {
+      thousand_characters: { type: 'number', unit: 'count' },
+      seconds: { type: 'number', unit: 'second' },
+      has_video: { type: 'boolean' },
+    } as const
+    await renderList([{ ...channel, model_name: test.name }], {
+      pricing: [
+        {
+          model_name: test.name,
+          version: 'v1',
+          configured: {
+            'billing_setting.plugin_billing_expr': { voice: test.expression },
+          },
+          effective: { CompletionRatio: 1 },
+          usage_schema: schema,
+          plugin_variants: [
+            {
+              plugin_key: 'voice',
+              plugin_name: 'Voice',
+              configured: test.expression,
+              effective: test.expression,
+              compatible: true,
+              usage_schema: schema,
+            },
+          ],
+        },
+      ],
+    })
+    expect(
+      screen.getByRole('button', { name: `View pricing for ${test.name}` })
+    ).toHaveTextContent(test.price)
+  }
+)
+
 it('opens the effective expression breakdown from the price without creating metadata', async () => {
   const expression =
     '(len <= 200000 ? tier("standard", p * 3 + c * 15 + cr * 0.3) : tier("long", p * 6 + c * 22.5 + cr * 0.6)) * (header("x-priority") == "high" ? 2 : 1)'

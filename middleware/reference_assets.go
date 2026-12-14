@@ -33,6 +33,11 @@ func ReferenceUploadRateLimit() gin.HandlerFunc {
 		if status < 400 || !constant.ErrorLogEnabled || c.GetInt("id") <= 0 {
 			return
 		}
+		// An absent cloud chunk asks the client to resume the upload. Its
+		// confirmation attempt is already recorded in the gateway log.
+		if c.GetBool("reference_chunk_missing") {
+			return
+		}
 		code, message := c.GetString("reference_upload_error_code"), c.GetString("reference_upload_error_message")
 		if code == "" {
 			code, message = "reference_upload_failed", "Reference upload failed"

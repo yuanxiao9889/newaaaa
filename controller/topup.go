@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -97,6 +98,13 @@ func GetTopUpInfo(c *gin.Context) {
 		}
 	}
 
+	common.OptionMapRWMutex.RLock()
+	payment := operation_setting.GetPaymentSetting()
+	allowCustomAmount := payment.AllowCustomAmount
+	amountOptions := slices.Clone(payment.AmountOptions)
+	discount := maps.Clone(payment.AmountDiscount)
+	common.OptionMapRWMutex.RUnlock()
+
 	data := gin.H{
 		"enable_online_topup":              isEpayTopUpEnabled(),
 		"enable_stripe_topup":              isStripeTopUpEnabled(),
@@ -118,8 +126,9 @@ func GetTopUpInfo(c *gin.Context) {
 		"stripe_min_topup":        setting.StripeMinTopUp,
 		"waffo_min_topup":         setting.WaffoMinTopUp,
 		"waffo_pancake_min_topup": setting.WaffoPancakeMinTopUp,
-		"amount_options":          operation_setting.GetPaymentSetting().AmountOptions,
-		"discount":                operation_setting.GetPaymentSetting().AmountDiscount,
+		"allow_custom_amount":     allowCustomAmount,
+		"amount_options":          amountOptions,
+		"discount":                discount,
 		"topup_link":              common.TopUpLink,
 	}
 	common.ApiSuccess(c, data)
@@ -268,7 +277,23 @@ func rejectInvalidCreditedQuota(c *gin.Context, userId int, quota decimal.Decima
 	return false
 }
 
+func rejectUnlistedTopUpAmount(c *gin.Context, amount int64) bool {
+	common.OptionMapRWMutex.RLock()
+	payment := operation_setting.GetPaymentSetting()
+	allowed := payment.AllowCustomAmount || slices.ContainsFunc(payment.AmountOptions, func(preset int) bool {
+		return preset > 0 && int64(preset) == amount
+	})
+	common.OptionMapRWMutex.RUnlock()
+	if !allowed {
+		paymentError(c, common.NewMessage("Invalid top-up amount"))
+	}
+	return !allowed
+}
+
 func rejectInvalidTopUpQuota(c *gin.Context, userId int, amount int64) bool {
+	if rejectUnlistedTopUpAmount(c, amount) {
+		return true
+	}
 	creditedQuota, err := validateTopUpQuota(amount)
 	if err == nil {
 		err = model.ValidateTopUpQuotaCapacity(userId, creditedQuota)

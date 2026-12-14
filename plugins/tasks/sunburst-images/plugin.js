@@ -1,8 +1,19 @@
+const imageCountField = {
+  type: "number", unit: "count", unitLabel: { en: "image", zh: "张" },
+  description: { en: "Image generation unit price", zh: "图片生成单价" },
+};
+
+function usesImageTokens(ctx) {
+  // The client-facing identity owns the tariff, including when an alias
+  // for per-image sales maps to the same upstream model.
+  return ctx.model?.toLowerCase() === "gpt-image-2";
+}
+
 export const meta = {
   apiVersion: 1,
   key: "sunburst-images",
   name: "Sunburst and Flare Images",
-  version: "1.0.3",
+  version: "1.0.5",
   author: { name: "OOpii" },
   description: {
     en: "Sunburst and Flare image generation and editing",
@@ -11,7 +22,7 @@ export const meta = {
   auth: "api_key",
   upstreams: ["vendor", "new_api"],
   models: [
-    "all-image-2",
+    "all-image-2", "all-image-2-H", "gpt-image-2",
     "all-image-2.5-sunburst", "all-image-2.5-flare",
     "gpt-image-2.5-sunburst-opi", "gpt-image-2.5-flare-opi",
     "all-image-2.6-sunburst", "all-image-2.6-flare",
@@ -20,12 +31,18 @@ export const meta = {
   ],
   fetchMode: "per_task",
   protocols: ["openai_image"],
-  usageSchema: {
-    image_count: {
-      type: "number", unit: "count", unitLabel: { en: "image", zh: "张" },
-      description: { en: "Image generation unit price", zh: "图片生成单价" },
+  usageSchema: { image_count: imageCountField },
+  usageProfiles: [{
+    models: ["gpt-image-2"],
+    schema: {
+      image_count: imageCountField,
+      text_input: { type: "number", unit: "token", description: { en: "Text input unit price", zh: "文本输入单价" } },
+      cached_input: { type: "number", unit: "token", description: { en: "Cached input unit price", zh: "缓存读取单价" } },
+      image_input: { type: "number", unit: "token", description: { en: "Image input unit price", zh: "图片输入单价" } },
+      output: { type: "number", unit: "token", description: { en: "Image generation output unit price", zh: "图片生成输出单价" } },
     },
-  },
+    examples: [{ label: "1024 × 1024", facts: { image_count: 1, text_input: 44, cached_input: 0, image_input: 0, output: 1756 } }],
+  }],
 };
 
 function imageCount(body) {
@@ -92,12 +109,26 @@ function imageOutput(body) {
       ((typeof item.url === "string" && /^https?:\/\//i.test(item.url)) ||
        (typeof item.b64_json === "string" && item.b64_json.length > 0)))) continue;
     return { data: candidate.data, ...(candidate.created ? { created: candidate.created } : {}),
-      ...(candidate.usage ? { usage: candidate.usage } : {}) };
+      ...((candidate.usage || body.usage) ? { usage: candidate.usage || body.usage } : {}) };
   }
   if (typeof body.image_url === "string" && /^https?:\/\//i.test(body.image_url)) {
-    return { data: [{ url: body.image_url }] };
+    return { data: [{ url: body.image_url }], ...(body.usage ? { usage: body.usage } : {}) };
   }
   return null;
+}
+
+// OpenAI Images can return both Images and Chat aliases. Match the gateway's
+// nonzero Images-field precedence and its p/cr/img/c token normalization.
+function imageTokenFacts(usage) {
+  if (!usage) return null;
+  const input = usage.input_tokens === 0 ? usage.prompt_tokens ?? 0 : usage.input_tokens ?? usage.prompt_tokens;
+  const output = usage.output_tokens === 0 ? usage.completion_tokens ?? 0 : usage.output_tokens ?? usage.completion_tokens;
+  const details = usage.input_tokens_details ?? usage.prompt_tokens_details;
+  const cached = details?.cached_tokens ?? 0;
+  const image = details?.image_tokens ?? 0;
+  if (![input, output, cached, image].every(v => Number.isInteger(v) && v >= 0) ||
+      input + output > 2147483647 || cached > input || image > input) return null;
+  return { text_input: Math.max(0, input - cached - image), cached_input: cached, image_input: image, output };
 }
 
 function taskId(value) {
@@ -138,6 +169,14 @@ export function parseTaskResult(ctx, body, response) {
   if (!output || body.error) return { status: "UNKNOWN" };
   const result = { status: "SUCCESS", progress: "100%" };
   if (output.data[0].url) result.url = output.data[0].url;
+  if (usesImageTokens(ctx)) {
+    const facts = imageTokenFacts(output.usage);
+    if (!facts) return { status: "FAILURE", reason: "Upstream did not report valid image token usage" };
+    const usage = output.usage;
+    const input = usage.input_tokens || usage.prompt_tokens || 0;
+    result.tokenUsage = { prompt_tokens: input, completion_tokens: facts.output, total_tokens: input + facts.output };
+    return result;
+  }
   if (output.usage) {
     const usage = output.usage;
     result.tokenUsage = { prompt_tokens: usage.prompt_tokens ?? usage.input_tokens,
@@ -147,7 +186,13 @@ export function parseTaskResult(ctx, body, response) {
 }
 
 export function extractUsage(ctx) {
-  return { image_count: imageCount(ctx.requestBody.body) };
+  const n = imageCount(ctx.requestBody.body);
+  // Reserve an estimated output per requested image. Only measured upstream
+  // counts reach final token billing. Mapped per-image aliases retain n alone.
+  if (usesImageTokens(ctx) && ctx.usagePurpose === "facts") {
+    return { image_count: n, text_input: 0, cached_input: 0, image_input: 0, output: 1756 * n };
+  }
+  return { image_count: n };
 }
 
 export function extractUsageOnSubmit(ctx, body) {
@@ -157,5 +202,7 @@ export function extractUsageOnSubmit(ctx, body) {
 
 export function extractUsageOnComplete(ctx, result, body) {
   const output = imageOutput(body);
-  return result.status === "SUCCESS" && output ? { image_count: output.data.length } : {};
+  if (result.status !== "SUCCESS" || !output) return {};
+  const facts = { image_count: output.data.length };
+  return usesImageTokens(ctx) ? { ...facts, ...imageTokenFacts(output.usage) } : facts;
 }

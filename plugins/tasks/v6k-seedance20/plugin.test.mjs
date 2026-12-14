@@ -28,6 +28,18 @@ test('client reference order, prompt and non-default duration survive channel ma
   assert.deepEqual(plugin.extractUsage(ctx), { seconds: 11 });
 });
 
+test('the channel can change the upstream model ID for the same public request', () => {
+  const requestBody = decode(input).requestBody;
+  for (const upstreamModel of ['官方按条SD2.0', '新版-V6K-720']) {
+    const request = plugin.buildSubmitRequest({ ...channel, upstreamModel, requestBody });
+    assert.equal(request.body.model, upstreamModel);
+    assert.equal(requestBody.model, model);
+  }
+  for (const upstreamModel of [undefined, '   ']) {
+    assert.throws(() => plugin.buildSubmitRequest({ ...channel, upstreamModel, requestBody }), /Missing upstream model ID/);
+  }
+});
+
 test('903 enforces the public duration, resolution and reference limits before submission', () => {
   for (const duration of [4, 5, 15]) {
     assert.equal(decode({ ...input, duration, images: Array(9).fill(input.images[0]), audios: Array(3).fill(input.audios[0]) }).requestBody.duration, duration);

@@ -369,6 +369,11 @@ func TestTransferRoutesRecoverOwnedResultsAfterQuotaExhaustion(t *testing.T) {
 
 func TestQiniuRevocationBindingAndChunkReuse(t *testing.T) {
 	setupBridgeSecurityDB(t)
+	previousErrorLogs := constant.ErrorLogEnabled
+	constant.ErrorLogEnabled = true
+	t.Cleanup(func() { constant.ErrorLogEnabled = previousErrorLogs })
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
+	t.Cleanup(func() { require.NoError(t, model.LOG_DB.Migrator().DropTable(&model.Log{})) })
 	require.NoError(t, appI18n.Init())
 	t.Setenv("OPICS_BRIDGE_TICKET_SECRET", strings.Repeat("ab", 32))
 	t.Setenv("TRANSFER_QINIU_CALLBACK_SECRET", strings.Repeat("q", 32))
@@ -377,20 +382,29 @@ func TestQiniuRevocationBindingAndChunkReuse(t *testing.T) {
 	t.Setenv("TRANSFER_QINIU_UPLOAD_ORIGIN", "https://upload.example.test")
 	t.Setenv("TRANSFER_QINIU_DIRECT_UPLOAD_ENABLED", "true")
 	var content bytes.Buffer
-	require.NoError(t, png.Encode(&content, image.NewRGBA(image.Rect(0, 0, 2, 2))))
-	data := content.Bytes()
+	encoder := png.Encoder{CompressionLevel: png.NoCompression}
+	require.NoError(t, encoder.Encode(&content, image.NewNRGBA(image.Rect(0, 0, 640, 480))))
+	fileData := content.Bytes()
+	require.Greater(t, len(fileData), service.ReferenceChunkBytes)
+	require.Less(t, len(fileData), 2*service.ReferenceChunkBytes)
+	fileHash := sha256.Sum256(fileData)
+	fileDigest := hex.EncodeToString(fileHash[:])
+	data := fileData[:service.ReferenceChunkBytes]
 	hash := sha256.Sum256(data)
 	digest := hex.EncodeToString(hash[:])
 	var reads atomic.Int32
-	var stored atomic.Bool
+	var storageStatus atomic.Int32
+	var storageBody atomic.Value
+	storageBody.Store(data)
+	storageStatus.Store(http.StatusNotFound)
 	storage := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reads.Add(1)
 		assert.Empty(t, r.Header.Get("Authorization"))
-		if !stored.Load() {
-			w.WriteHeader(404)
+		if status := int(storageStatus.Load()); status != http.StatusOK {
+			w.WriteHeader(status)
 			return
 		}
-		w.Write(data)
+		_, _ = w.Write(storageBody.Load().([]byte))
 	}))
 	defer storage.Close()
 	previousTransport := http.DefaultTransport
@@ -460,8 +474,27 @@ func TestQiniuRevocationBindingAndChunkReuse(t *testing.T) {
 	}
 	t.Setenv("TRANSFER_QINIU_DOWNLOAD_AUTH_VERIFIED", "false")
 	assert.Equal(t, 403, send(secret, "/"+claim.ObjectKey, "GET", ticket))
-	prepared, err := store.PrepareResumable(owner.Id, service.ReferencePrepareRequest{SHA256: digest, Size: int64(len(data)), MIME: "image/png"})
+	reference := "/v1/uploads/references/resumable"
+	request := func(method, path string, body []byte, chunkDigest string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token.Key)
+		if method == http.MethodPut {
+			req.Header.Set("Content-Type", "application/octet-stream")
+			req.Header.Set("X-Chunk-SHA256", chunkDigest)
+		} else {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		return out
+	}
+	fileInput := service.ReferencePrepareRequest{SHA256: fileDigest, Size: int64(len(fileData)), MIME: "image/png"}
+	prepareBody, err := common.Marshal(fileInput)
 	require.NoError(t, err)
+	preparation := request("POST", reference+"/prepare", prepareBody, "")
+	require.Equal(t, 200, preparation.Code)
+	var prepared service.ReferenceResumableResult
+	require.NoError(t, common.Unmarshal(preparation.Body.Bytes(), &prepared))
 	chunk, _, err := store.QiniuChunk(owner.Id, prepared.UploadID, 0, digest)
 	require.NoError(t, err)
 	_, _, err = store.QiniuChunk(owner.Id+1, prepared.UploadID, 0, digest)
@@ -480,7 +513,7 @@ func TestQiniuRevocationBindingAndChunkReuse(t *testing.T) {
 		return out
 	}
 	input := gin.H{"upload_id": prepared.UploadID, "index": 0, "sha256": digest}
-	for _, index := range []int64{-1, 1, 1 << 44, 1<<63 - 1} {
+	for _, index := range []int64{-1, 2, 1 << 44, 1<<63 - 1} {
 		out := call("prepare", gin.H{"upload_id": prepared.UploadID, "index": index, "sha256": digest}, token.Key)
 		assert.Equal(t, 400, out.Code, out.Body.String())
 	}
@@ -512,16 +545,45 @@ func TestQiniuRevocationBindingAndChunkReuse(t *testing.T) {
 	assert.EqualValues(t, grant.ExpiresAt, uploadPolicy["deadline"])
 	assert.InDelta(t, time.Now().Add(time.Minute).Unix(), grant.ExpiresAt, 2)
 	completion := gin.H{"ticket": grant.Ticket}
-	out = call("complete", completion, token.Key)
-	assert.Equal(t, 502, out.Code, out.Body.String())
-	assert.Contains(t, out.Body.String(), "reference_download_failed", "missing storage bytes must permit route recovery")
+	logs := model.LOG_DB.Model(&model.Log{}).Where("user_id = ? AND type = ? AND model_name = ?", owner.Id, model.LogTypeError, "reference-upload")
+	var beforeErrors, afterErrors int64
+	require.NoError(t, logs.Count(&beforeErrors).Error)
+	for _, tc := range []struct {
+		storageStatus int32
+		body          []byte
+		reason        string
+	}{
+		{404, nil, "reference_chunk_missing"},
+		{612, nil, "reference_chunk_missing"},
+		{503, nil, ""},
+		{403, nil, ""},
+		{200, data[:len(data)-1], ""},
+		{200, bytes.Repeat([]byte{0}, len(data)), ""},
+	} {
+		storageStatus.Store(tc.storageStatus)
+		storageBody.Store(tc.body)
+		out = call("complete", completion, token.Key)
+		require.Equal(t, 502, out.Code, out.Body.String())
+		var body struct {
+			Error struct{ Code, Reason string }
+		}
+		require.NoError(t, common.Unmarshal(out.Body.Bytes(), &body))
+		assert.Equal(t, "reference_download_failed", body.Error.Code)
+		assert.Equal(t, tc.reason, body.Error.Reason)
+		require.NoError(t, logs.Count(&afterErrors).Error)
+		if tc.reason == "" {
+			beforeErrors++
+		}
+		assert.Equal(t, beforeErrors, afterErrors)
+	}
 	stale := chunk
 	stale.UploadID = strings.Repeat("0", 64)
 	staleGrant, ready, err := store.AuthorizeQiniuUpload(context.Background(), stale)
 	assert.ErrorIs(t, err, service.ErrReferenceMissing)
 	assert.False(t, ready)
 	assert.Empty(t, staleGrant.Token, "missing session must never issue another native token")
-	stored.Store(true) // Kodo accepted the object; its upload ACK was lost.
+	storageBody.Store(data)
+	storageStatus.Store(http.StatusOK) // Kodo accepted the object; its upload ACK was lost.
 	before := reads.Load()
 	for _, update := range []map[string]any{{"status": common.TokenStatusDisabled}, {"status": common.TokenStatusEnabled, "expired_time": time.Now().Unix() - 1}, {"expired_time": -1, "key": "rotated"}} {
 		require.NoError(t, model.DB.Model(&token).Updates(update).Error)
@@ -553,11 +615,48 @@ func TestQiniuRevocationBindingAndChunkReuse(t *testing.T) {
 	_, ready, err = store.AuthorizeQiniuUpload(context.Background(), chunk)
 	require.NoError(t, err)
 	assert.True(t, ready)
-	complete, err := store.CompleteResumable(owner.Id, prepared.UploadID)
+	// The first chunk is durable. Only the missing second chunk should
+	// be sent through the original session to finish the reference.
+	tail := fileData[len(data):]
+	tailHash := sha256.Sum256(tail)
+	tailDigest := hex.EncodeToString(tailHash[:])
+	storageStatus.Store(612)
+	out = call("prepare", gin.H{"upload_id": prepared.UploadID, "index": 1, "sha256": tailDigest}, token.Key)
+	require.Equal(t, 200, out.Code)
+	var tailGrant struct{ Ticket string }
+	require.NoError(t, common.Unmarshal(out.Body.Bytes(), &tailGrant))
+	require.NoError(t, logs.Count(&beforeErrors).Error)
+	out = call("complete", gin.H{"ticket": tailGrant.Ticket}, token.Key)
+	require.Equal(t, 502, out.Code)
+	assert.Contains(t, out.Body.String(), "reference_chunk_missing")
+	require.NoError(t, logs.Count(&afterErrors).Error)
+	assert.Equal(t, beforeErrors, afterErrors)
+	path := reference + "/" + prepared.UploadID
+	out = request("GET", path, nil, "")
+	require.Equal(t, 200, out.Code)
+	assert.Contains(t, out.Body.String(), `"received_chunks":[0]`)
+	// A corrupt retry through the relay is a genuine client upload error.
+	out = request("PUT", path+"/chunks/1", data[:len(tail)], tailDigest)
+	require.Equal(t, 409, out.Code)
+	assert.Contains(t, out.Body.String(), "reference_upload_conflict")
+	require.NoError(t, logs.Count(&afterErrors).Error)
+	assert.Equal(t, beforeErrors+1, afterErrors)
+	var lastError model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", owner.Id, model.LogTypeError).Last(&lastError).Error)
+	assert.Contains(t, lastError.Other, "reference_upload_conflict")
+	assert.Zero(t, lastError.Quota)
+	out = request("PUT", path+"/chunks/1", tail, tailDigest)
+	require.Equal(t, 200, out.Code)
+	assert.Contains(t, out.Body.String(), `"received_chunks":[0,1]`)
+	out = request("POST", path+"/complete", nil, "")
+	require.Equal(t, 200, out.Code)
+	assert.Contains(t, out.Body.String(), `"status":"ready"`)
+	file, mime, err := store.Read(owner.Id, fileDigest, false)
 	require.NoError(t, err)
-	assert.Equal(t, "ready", complete.Status)
-	reused, err := store.PrepareResumable(owner.Id, service.ReferencePrepareRequest{SHA256: digest, Size: int64(len(data)), MIME: "image/png"})
+	assert.Equal(t, "image/png", mime)
+	assert.True(t, bytes.Equal(fileData, file), "published bytes must match the original PNG")
+	reused, err := store.PrepareResumable(owner.Id, fileInput)
 	require.NoError(t, err)
 	assert.Equal(t, "ready", reused.Status)
-	assert.Equal(t, readsAfterImport, reads.Load())
+	assert.Equal(t, readsAfterImport+2, reads.Load(), "the missing chunk was checked at prepare and complete only")
 }

@@ -448,6 +448,52 @@ func TestCleanupExpiredAsyncImagesCompactsExpiredTerminalTaskData(t *testing.T) 
 	require.Contains(t, string(fresh.Data), "data:image")
 }
 
+func TestCleanupExpiredAsyncImagesSkipsEquivalentSummary(t *testing.T) {
+	truncate(t)
+	const taskID = "task_expired_long_prompt"
+	const finishedAt int64 = 1_700_000_000
+	prompt := strings.Repeat("image & ", 300)
+	task := &model.Task{
+		TaskID:     taskID,
+		Platform:   constant.TaskPlatformInternalImage,
+		Action:     constant.TaskActionImageGenerate,
+		Status:     model.TaskStatusSuccess,
+		FinishTime: finishedAt,
+		UpdatedAt:  finishedAt,
+		PrivateData: model.TaskPrivateData{
+			AssetType: AsyncImageAssetType,
+			ExpiresAt: finishedAt + 3600,
+			ImageAssets: []model.AsyncImageAsset{{
+				LocalPath:     writeAsyncImageTestFile(t, "expired.png"),
+				RevisedPrompt: prompt + "!",
+			}},
+		},
+	}
+	// The database may return a different key order, spacing and string escaping.
+	formatted := fmt.Sprintf(`{ "created": %d, "data": [{ "revised_prompt": "%s\u0021", "url": %q }] }`,
+		finishedAt, prompt, BuildAsyncImageContentURL(taskID))
+	withInlineData := strings.Replace(formatted, `"url":`, `"b64_json": "YQ==", "url":`, 1)
+	// Literal ampersands make even the payload with an extra field shorter than Go's output.
+	require.Less(t, len(withInlineData), len(BuildStoredAsyncImageResultsData(task, finishedAt)))
+	task.Data = []byte(withInlineData)
+	require.NoError(t, model.DB.Create(task).Error)
+
+	require.NoError(t, CleanupExpiredAsyncImages())
+	var stored model.Task
+	require.NoError(t, model.DB.First(&stored, task.ID).Error)
+	assert.JSONEq(t, formatted, string(stored.Data))
+	assert.Greater(t, stored.UpdatedAt, finishedAt)
+
+	require.NoError(t, model.DB.Model(task).UpdateColumns(map[string]any{
+		"data": []byte(formatted), "updated_at": finishedAt,
+	}).Error)
+	for range 2 {
+		require.NoError(t, CleanupExpiredAsyncImages())
+	}
+	require.NoError(t, model.DB.First(&stored, task.ID).Error)
+	assert.Equal(t, finishedAt, stored.UpdatedAt)
+}
+
 func setAsyncImageRetentionHoursForTest(t *testing.T, value string) {
 	t.Helper()
 	common.OptionMapRWMutex.Lock()

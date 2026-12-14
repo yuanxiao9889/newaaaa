@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { decemberGenerationContracts } from './december-models'
 import type { ContractParameter } from './contract-parameters'
 
 export type GenerationContract = {
@@ -43,6 +44,7 @@ const imageBody = {
 }
 
 export const generationContracts: GenerationContract[] = [
+  ...decemberGenerationContracts,
   {
     id: 'dou55-image',
     title: 'Dou 5.5',

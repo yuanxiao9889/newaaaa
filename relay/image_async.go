@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -182,7 +183,7 @@ func SubmitInternalAsyncImageTask(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 	task.Data = service.BuildPendingAsyncImageTaskData(task)
 
-	err := saveInternalAsyncImageReplay(c, task)
+	err := saveInternalAsyncImageReplay(c, task, info)
 	if err != nil {
 		return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
@@ -202,6 +203,7 @@ func SubmitInternalAsyncImageTask(c *gin.Context, info *relaycommon.RelayInfo, r
 		err = SaveNativeAsyncImageSnapshot(task, native[0])
 	}
 	if err != nil {
+		_ = os.Remove(task.PrivateData.ImageBillingInputPath)
 		if replay := task.PrivateData.ImageRetry; replay != nil {
 			_ = os.Remove(replay.BodyPath)
 		}
@@ -209,6 +211,7 @@ func SubmitInternalAsyncImageTask(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 
 	if err = service.InsertImageTaskWithReferences(task); err != nil {
+		_ = os.Remove(task.PrivateData.ImageBillingInputPath)
 		_ = os.Remove(task.PrivateData.RequestBodyPath)
 		if replay := task.PrivateData.ImageRetry; replay != nil {
 			_ = os.Remove(replay.BodyPath)
@@ -287,21 +290,25 @@ func submitInternalAsyncProtocolImageTask(c *gin.Context, info *relaycommon.Rela
 	task.PrivateData.BillingError = ""
 	task.PrivateData.BillingUpdatedAt = time.Now().Unix()
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
-		ModelPrice:      info.PriceData.ModelPrice,
-		FixedPriceUnit:  info.PriceData.FixedPriceUnit,
-		GroupRatio:      info.PriceData.GroupRatioInfo.GroupRatio,
-		ModelRatio:      info.PriceData.ModelRatio,
-		OtherRatios:     info.PriceData.OtherRatios(),
-		OriginModelName: info.OriginModelName,
-		PerCallBilling:  info.PriceData.UsePrice,
+		ModelPrice:              info.PriceData.ModelPrice,
+		FixedPriceUnit:          info.PriceData.FixedPriceUnit,
+		GroupRatio:              info.PriceData.GroupRatioInfo.GroupRatio,
+		ModelRatio:              info.PriceData.ModelRatio,
+		OtherRatios:             info.PriceData.OtherRatios(),
+		OriginModelName:         info.OriginModelName,
+		PerCallBilling:          info.PriceData.UsePrice,
+		TieredSnapshot:          info.TieredBillingSnapshot,
+		ImageTokenFallbackQuota: info.ImageTokenFallbackQuota,
+		ImageTokenReserveUSD:    info.ImageTokenReserveUSD,
 	}
 	task.Data = service.BuildPendingAsyncImageTaskData(task)
 
-	err := saveInternalAsyncImageReplay(c, task)
+	err := saveInternalAsyncImageReplay(c, task, info)
 	if err != nil {
 		return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
 	if err = service.InsertImageTaskWithReferences(task); err != nil {
+		_ = os.Remove(task.PrivateData.ImageBillingInputPath)
 		_ = os.Remove(task.PrivateData.RequestBodyPath)
 		return types.NewErrorWithStatusCode(err, types.ErrorCodeUpdateDataError, http.StatusInternalServerError)
 	}
@@ -316,9 +323,13 @@ func submitInternalAsyncProtocolImageTask(c *gin.Context, info *relaycommon.Rela
 	return nil
 }
 
-func saveInternalAsyncImageReplay(c *gin.Context, task *model.Task) error {
+func saveInternalAsyncImageReplay(c *gin.Context, task *model.Task, info *relaycommon.RelayInfo) error {
 	path, size, err := saveInternalAsyncImageRequestSnapshot(c, task.TaskID)
 	if err != nil {
+		return err
+	}
+	if err = SaveImageBillingInput(task, info); err != nil {
+		_ = os.Remove(path)
 		return err
 	}
 	task.PrivateData.RequestBodyPath, task.PrivateData.RequestBodySize = path, size
@@ -334,6 +345,70 @@ func saveInternalAsyncImageReplay(c *gin.Context, task *model.Task) error {
 		_ = os.Remove(path)
 	}
 	return nil
+}
+
+// Request-dependent prices need the same request facts after a worker restart.
+// Token-only prices need no extra storage. Seal temporary pricing inputs and
+// keep them separate from task records and provider polling tickets.
+func SaveImageBillingInput(task *model.Task, info *relaycommon.RelayInfo) error {
+	snap, input := info.TieredBillingSnapshot, info.BillingRequestInput
+	if snap == nil || snap.TaskUsageBilling || input == nil {
+		return nil
+	}
+	vars := billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
+	if !vars["param"] && !vars["header"] {
+		return nil
+	}
+	frozen := billingexpr.RequestInput{ImageCount: input.ImageCount}
+	if vars["param"] {
+		frozen.Body = input.Body
+	}
+	if vars["header"] {
+		frozen.Headers = input.Headers
+	}
+	raw, err := common.Marshal(frozen)
+	if err != nil {
+		return err
+	}
+	data, nonce, version, err := common.EncryptString(string(raw))
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(common.GetAsyncImageRequestStoragePath(), task.TaskID+"-billing-*")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(file, "%s\n%s\n%s", version, nonce, data)
+	closeErr := file.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(file.Name())
+		return err
+	}
+	task.PrivateData.ImageBillingInputPath = file.Name()
+	return nil
+}
+
+func ReadImageBillingInput(path string) (*billingexpr.RequestInput, error) {
+	sealed, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.SplitN(string(sealed), "\n", 3)
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("invalid image billing input envelope")
+	}
+	raw, err := common.DecryptString(parts[2], parts[1], parts[0])
+	if err != nil {
+		return nil, err
+	}
+	var input billingexpr.RequestInput
+	if err = common.UnmarshalJsonStr(raw, &input); err != nil {
+		return nil, err
+	}
+	return &input, nil
 }
 
 func saveInternalAsyncImageRequestSnapshot(c *gin.Context, taskID string) (string, int64, error) {

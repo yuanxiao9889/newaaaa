@@ -226,7 +226,7 @@ func transferRequestDigest(r *http.Request, body []byte) (string, error) {
 	}
 	canonical := body
 	if mediaType == "application/json" {
-		canonical, err = canonicalTransferJSON(body)
+		canonical, err = common.CanonicalJSON(body)
 	} else if mediaType == "multipart/form-data" {
 		reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
 		parts := make([]string, 0)
@@ -267,51 +267,4 @@ func transferRequestDigest(r *http.Request, body []byte) (string, error) {
 		_, _ = io.WriteString(hash, "\x00image-retry-task\x00"+retryTask)
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
-}
-
-func canonicalTransferJSON(raw []byte) ([]byte, error) {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 {
-		return nil, errors.New("empty JSON")
-	}
-	switch raw[0] {
-	case '{':
-		var values map[string]common.RawMessage
-		if err := common.Unmarshal(raw, &values); err != nil {
-			return nil, err
-		}
-		for key, value := range values {
-			encoded, err := canonicalTransferJSON(value)
-			if err != nil {
-				return nil, err
-			}
-			values[key] = encoded
-		}
-		return common.Marshal(values)
-	case '[':
-		var values []common.RawMessage
-		if err := common.Unmarshal(raw, &values); err != nil {
-			return nil, err
-		}
-		for i, value := range values {
-			encoded, err := canonicalTransferJSON(value)
-			if err != nil {
-				return nil, err
-			}
-			values[i] = encoded
-		}
-		return common.Marshal(values)
-	case '"':
-		var value string
-		if err := common.Unmarshal(raw, &value); err != nil {
-			return nil, err
-		}
-		return common.Marshal(value)
-	default:
-		var validated common.RawMessage
-		if err := common.Unmarshal(raw, &validated); err != nil {
-			return nil, err
-		}
-		return validated, nil // Preserve integer precision and explicit 0/false.
-	}
 }

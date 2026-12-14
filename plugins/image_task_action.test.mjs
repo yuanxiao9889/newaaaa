@@ -73,3 +73,31 @@ test('Sunburst edits accept both async ID fields and render the completed provid
     assert.deepEqual(plugin.protocols.openai_image.render(ctx, { data: completed }), image);
   }
 });
+
+test('Sunburst meters direct GPT Image 2 by actual tokens and its fixed-price alias by image', async () => {
+  const source = await readFile(new URL('./tasks/sunburst-images/plugin.js', import.meta.url), 'utf8');
+  const plugin = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+  const ctx = { model: 'gpt-image-2', upstreamModel: 'gpt-image-2', usagePurpose: 'facts',
+    requestBody: { body: { kind: 'json', value: { n: 2 } } } };
+  const alias = { ...ctx, model: 'all-image-2-H' };
+  const image = { data: [{ url: 'https://cdn.example/result.png' }] };
+  assert.ok(plugin.meta.models.includes(ctx.model));
+  assert.deepEqual(plugin.extractUsage(alias), { image_count: 2 });
+  assert.ok(plugin.extractUsage(ctx).output > 0);
+  const usage = { input_tokens: 1000, output_tokens: 0, completion_tokens: 1500,
+    input_tokens_details: { cached_tokens: 150, image_tokens: 600 } };
+  const expected = { image_count: 1, text_input: 250, cached_input: 150, image_input: 600, output: 1500 };
+  for (const body of [{ ...image, usage }, { result: image, usage }, { image_url: image.data[0].url, usage }]) {
+    const immediate = plugin.parseSubmitResponse(ctx, { statusCode: 200, body });
+    assert.equal(immediate.immediate.status, 'SUCCESS');
+    assert.deepEqual(immediate.immediate.tokenUsage, { prompt_tokens: 1000, completion_tokens: 1500, total_tokens: 2500 });
+    assert.deepEqual(plugin.extractUsageOnComplete(ctx, immediate.immediate, immediate.taskData), expected);
+    assert.deepEqual(plugin.extractUsageOnComplete(ctx, plugin.parseTaskResult(ctx, body), body), expected);
+    assert.deepEqual(plugin.extractUsageOnComplete(alias, immediate.immediate, body), { image_count: 1 });
+  }
+  for (const invalid of [undefined, { total_tokens: 500 }, { ...usage, output_tokens: -1 },
+    { ...usage, input_tokens: 2147483647 }]) {
+    assert.equal(plugin.parseTaskResult(ctx, { ...image, usage: invalid }).status, 'FAILURE');
+  }
+  assert.equal(plugin.parseTaskResult(alias, image).status, 'SUCCESS');
+});

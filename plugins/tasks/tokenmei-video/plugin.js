@@ -1,9 +1,11 @@
 // New API task plugin for explicitly bound TokenMei-compatible video channels.
 const AGGREGATE_MODEL = "全能视频2.5-301010-720-聚合";
+const SHARED_720 = "全能视频2.5-30-720";
+const FIXED_720_MODELS = [AGGREGATE_MODEL, SHARED_720];
 const SECONDS_480 = "全能视频2.5-301010-480-s";
 const SECONDS_720 = "全能视频2.5-301010-720-s";
 const SECONDS_RESOLUTIONS = { [SECONDS_480]: "480p", [SECONDS_720]: "720p" };
-const MODELS = ["全能视频2.5-301010-sss", AGGREGATE_MODEL, SECONDS_480, SECONDS_720];
+const MODELS = ["全能视频2.5-301010-sss", ...FIXED_720_MODELS, SECONDS_480, SECONDS_720];
 const RESOLUTIONS = ["480p", "720p", "1080p"];
 const RATIOS = ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9", "adaptive"];
 const MEDIA = [
@@ -17,7 +19,7 @@ function usageSchema(resolutions) {
   };
 }
 export const meta = {
-  apiVersion: 1, key: "tokenmei-video", name: "TokenMei Video", version: "1.3.0",
+  apiVersion: 1, key: "tokenmei-video", name: "TokenMei Video", version: "1.3.2",
   author: { name: "OOpii" }, description: { zh: "通过 TokenMei 生成异步视频", en: "Asynchronous video generation via TokenMei" },
   website: "https://tokenmei.com/zh/docs/videos", baseUrl: "https://tokenmei.com",
   auth: "api_key", models: MODELS, protocols: ["openai_video"], fetchMode: "per_task",
@@ -27,7 +29,7 @@ export const meta = {
     models: [SECONDS_480], schema: usageSchema(["480p"]),
     examples: [{ label: "480p / 5s", facts: { seconds: 5, resolution: "480p" } }],
   }, {
-    models: [AGGREGATE_MODEL, SECONDS_720], schema: usageSchema(["720p"]),
+    models: [...FIXED_720_MODELS, SECONDS_720], schema: usageSchema(["720p"]),
     examples: [{ label: "720p / 5s", facts: { seconds: 5, resolution: "720p" } }],
   }],
 };
@@ -74,7 +76,7 @@ function sharedSecondsRequest(req) {
   }
   return fields;
 }
-function normalize(req, model) {
+function normalize(req, model, upstreamModel) {
   if (!req || typeof req !== "object" || Array.isArray(req) || !MODELS.includes(model) || (req.model !== undefined && req.model !== model)) throw new Error("Unsupported video request or model");
   if (SECONDS_RESOLUTIONS[model]) req = sharedSecondsRequest(req);
   const fields = ["model", "prompt", "duration", "seconds", "ratio", "aspect_ratio", "resolution", "generate_audio", "watermark", "seed", "camera_fixed", "n", "stream"];
@@ -82,10 +84,13 @@ function normalize(req, model) {
   for (const key of Object.keys(req)) if (!fields.includes(key)) throw new Error("Unsupported video request field: " + key);
   if (typeof req.prompt !== "string" || !req.prompt.trim()) throw new Error("A prompt is required");
   if (req.n !== undefined && req.n !== 1 || req.stream !== undefined && req.stream !== false) throw new Error("Only single asynchronous videos are supported");
+  if (model === SHARED_720 && req.duration !== undefined && req.seconds !== undefined && String(req.duration) !== String(req.seconds)) throw new Error("Conflicting seconds/duration");
   const value = req.duration !== undefined ? req.duration : req.seconds !== undefined ? req.seconds : 5;
   const duration = Number(value);
-  if (!/^[0-9]+$/.test(String(value)) || !["number","string"].includes(typeof value) || !Number.isSafeInteger(duration) || duration < 5 || duration > 30) throw new Error("Duration must be 5 to 30 seconds");
-  const fixedResolution = model === AGGREGATE_MODEL ? "720p" : SECONDS_RESOLUTIONS[model];
+  // Decode precedes channel selection. Recheck the selected mapping in the driver.
+  const minSeconds = model === SHARED_720 && (upstreamModel === undefined || upstreamModel === "seedance2.5-720p-SvipTT") ? 4 : 5;
+  if (!/^[0-9]+$/.test(String(value)) || !["number","string"].includes(typeof value) || !Number.isSafeInteger(duration) || duration < minSeconds || duration > 30) throw new Error("Duration must be " + minSeconds + " to 30 seconds");
+  const fixedResolution = FIXED_720_MODELS.includes(model) ? "720p" : SECONDS_RESOLUTIONS[model];
   const resolution = req.resolution === undefined ? (fixedResolution || "720p") : req.resolution;
   if (fixedResolution && resolution !== fixedResolution) throw new Error("Resolution must be " + fixedResolution);
   const ratio = req.ratio !== undefined ? req.ratio : req.aspect_ratio !== undefined ? req.aspect_ratio : "16:9";
@@ -107,6 +112,9 @@ function normalize(req, model) {
     const urls = Array.isArray(input) ? input : [input];
     if (urls.length > limit || !urls.every(publicUrl)) throw new Error("Invalid public media URLs for " + key);
     if (urls.length) body[key] = limit === 1 ? urls[0] : urls;
+  }
+  if (duration === 4 && (body.reference_videos || body.reference_audio || (body.reference_images || []).length > 9)) {
+    throw new Error("Video/audio references or more than 9 images require at least 5 output seconds");
   }
   if (body.last_frame && !body.first_frame || body.first_frame && (body.reference_images || body.reference_videos || body.reference_audio)) {
     throw new Error("Use first/last frames or reference media separately");
@@ -134,19 +142,19 @@ function reason(error, ctx) {
 }
 export function buildSubmitRequest(ctx) {
   if ((ctx.files || []).length) throw new Error("Publish reference media as URLs before submitting");
-  const body = normalize(ctx.requestBody, ctx.model);
   if (typeof ctx.upstreamModel !== "string" || !ctx.upstreamModel.trim()) throw new Error("Missing mapped model ID");
+  const body = normalize(ctx.requestBody, ctx.model, ctx.upstreamModel);
   body.model = ctx.upstreamModel;
   return { url: base(ctx) + "/videos", method: "POST", headers: { ...auth(ctx), "Content-Type": "application/json" }, body };
 }
 export function extractUsage(ctx) {
-  const body = normalize(ctx.requestBody, ctx.model);
+  const body = normalize(ctx.requestBody, ctx.model, ctx.upstreamModel);
   return { seconds: body.duration, resolution: body.resolution };
 }
 export function parseSubmitResponse(ctx, response) {
   if (response.statusCode < 200 || response.statusCode >= 300) throw new Error("TokenMei HTTP " + response.statusCode + ": " + reason((response.body || {}).error, ctx));
   const body = response.body || {}, id = taskId(body.id);
-  const request = normalize(ctx.requestBody, ctx.model);
+  const request = normalize(ctx.requestBody, ctx.model, ctx.upstreamModel);
   const parsed = { taskId: id, taskData: { seconds: String(request.duration), resolution: request.resolution, aspect_ratio: request.ratio } };
   const result = parseTaskResult({ ...ctx, taskId: id }, body);
   if (result.status === "SUCCESS" || result.status === "FAILURE") parsed.immediate = result;

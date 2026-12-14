@@ -615,10 +615,27 @@ func compactExpiredAsyncImageTaskData(task *model.Task) error {
 	default:
 		return nil
 	}
-	if len(data) == 0 || string(data) == string(task.Data) {
+	if len(data) == 0 || matchesAsyncImageTaskSummary(task.Data, data) {
 		return nil
 	}
 	return model.UpdateTaskData(task.ID, data)
+}
+
+func matchesAsyncImageTaskSummary(stored, summary []byte) bool {
+	if bytes.Equal(stored, summary) {
+		return true
+	}
+	// Neither field belongs to a summary. Skip copying inline image payloads just to compare them.
+	if bytes.Contains(stored, []byte(`"b64_json":`)) || bytes.Contains(stored, []byte(`"inlineData":`)) {
+		return false
+	}
+	// MySQL can reorder keys and add whitespace when it returns a JSON column.
+	current, err := common.CanonicalJSON(stored)
+	if err != nil {
+		return false
+	}
+	expected, err := common.CanonicalJSON(summary)
+	return err == nil && bytes.Equal(current, expected)
 }
 
 func asyncImageTaskDataNeedsCompaction(data []byte) bool {

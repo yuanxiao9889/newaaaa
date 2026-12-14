@@ -16,7 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/pkg/billingexpr"
+
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -265,10 +265,10 @@ func runRetryableAsyncImageRelay(ctx context.Context, task *model.Task) ([]byte,
 					ImageTokenFallbackQuota: info.ImageTokenFallbackQuota, ImageTokenReserveUSD: info.ImageTokenReserveUSD,
 				}
 				retry.SettlementQuota = common.GetPointer(info.PriceData.QuotaToPreConsume)
-				if input := info.BillingRequestInput; input != nil {
-					// Image pricing contains only validated scalar parameters. Keep
-					// those frozen for settlement; never persist request credentials.
-					retry.SettlementInput = &billingexpr.RequestInput{Body: append([]byte(nil), input.Body...), ImageCount: input.ImageCount}
+				retry.SettlementInput = nil
+				if err := relay.SaveImageBillingInput(task, info); err != nil {
+					common.CleanupBodyStorage(c)
+					return nil, channel.Id, proxy, nil, err
 				}
 				if info.ImageTokenFallbackQuota != nil {
 					retry.SettlementQuota = common.GetPointer(*info.ImageTokenFallbackQuota)

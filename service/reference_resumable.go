@@ -18,6 +18,7 @@ import (
 const ReferenceChunkBytes = 1 << 20
 
 var ErrReferenceConflict = errors.New("reference upload content conflicts with the prepared asset")
+var errReferenceChunkDigestMismatch = fmt.Errorf("%w: chunk SHA-256 mismatch", ErrReferenceConflict)
 
 // The manifest is a durable receipt, not a cache hint: a chunk becomes visible
 // only after both its data and the replacement manifest have been synchronized.
@@ -263,7 +264,7 @@ func (s *ReferenceUploadStore) WriteResumableChunk(user int, id string, index in
 	}
 	digest := sha256.Sum256(data)
 	if hex.EncodeToString(digest[:]) != expectedHash {
-		return ReferenceResumableResult{}, ErrReferenceConflict
+		return ReferenceResumableResult{}, errReferenceChunkDigestMismatch
 	}
 	unlock, err := s.lockResumable()
 	if err != nil {

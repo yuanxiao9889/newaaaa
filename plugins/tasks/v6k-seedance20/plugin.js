@@ -8,7 +8,7 @@ const MEDIA = {
 const RATIOS = ["16:9", "9:16", "4:3", "1:1", "3:4"];
 export const meta = {
   apiVersion: 1, key: "v6k-seedance20", name: "V6K Seedance 2.0",
-  version: "1.0.1", author: { name: "OOpii" },
+  version: "1.0.2", author: { name: "OOpii" },
   description: { en: "Video generation via V6K Seedance 2.0", zh: "通过 V6K Seedance 2.0 生成视频" },
   website: "https://www.v6k.top/docs", baseUrl: "https://www.v6k.top",
   // Do not claim channelTypes: type 1 is owned by the factory Sora plugin.
@@ -96,7 +96,7 @@ function safeReason(body, ctx) {
 export function buildSubmitRequest(ctx) {
   if ((ctx.files || []).length) throw new Error("Publish reference media as URLs before submitting");
   const body = normalize(ctx.requestBody, ctx.model), upstream = ctx.upstreamModel;
-  if (upstream !== "官方按条SD2.0") throw new Error("Unexpected V6K model mapping");
+  if (typeof upstream !== "string" || !upstream.trim()) throw new Error("Missing upstream model ID");
   const { duration: seconds, ...fields } = body;
   return {
     url: endpoint(ctx.baseUrl), method: "POST",
