@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"gorm.io/gorm"
 )
 
@@ -221,13 +222,45 @@ func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) 
 	return result.RowsAffected > 0, nil
 }
 
+const MidjourneyRetrying = "RETRYING"
+
+// A switched job retains its public ID and the original billing channel.
+// Only the provider receiving polls and related actions sees the replacement ID.
+func (m *Midjourney) UpstreamID() (string, error) {
+	if m.BillingChannelId == 0 {
+		return m.MjId, nil
+	}
+	task, exists, err := GetByTaskId(m.UserId, m.MjId)
+	if err != nil {
+		return "", err
+	}
+	if !exists && m.ChannelId == m.BillingChannelId {
+		return m.MjId, nil // legacy billed job without a companion row
+	}
+	if !exists || task.Platform != constant.TaskPlatformMidjourney || task.PrivateData.UpstreamTaskID == "" {
+		return "", errors.New("missing Midjourney upstream task ID")
+	}
+	return task.PrivateData.UpstreamTaskID, nil
+}
+
+// Claim before network I/O. A stale poll cannot claim the next provider's job,
+// even after a round returns to the same channel and status.
+func (m *Midjourney) ClaimRetry(ctx context.Context, now int64) (bool, error) {
+	// Updating Model(m) would mutate the losing worker's source status
+	// even when no row matched, letting it finalize another worker's claim.
+	result := DB.WithContext(ctx).Model(&Midjourney{}).
+		Where("id = ? AND status = ? AND channel_id = ? AND submit_time = ? AND progress <> ?", m.Id, m.Status, m.ChannelId, m.SubmitTime, "100%").
+		Updates(map[string]any{"status": MidjourneyRetrying, "start_time": now})
+	return result.RowsAffected == 1, result.Error
+}
+
 // UpdateWithAsyncTask commits both public representations together. A failed
 // async write must leave the MJ row pending so the next poll can retry it.
-func (midjourney *Midjourney) UpdateWithAsyncTask(ctx context.Context, fromStatus string, task *Task, fromTaskStatus TaskStatus) (bool, error) {
+func (midjourney *Midjourney) UpdateWithAsyncTask(ctx context.Context, source *Midjourney, task *Task, fromTaskStatus TaskStatus) (bool, error) {
 	conflict := errors.New("Midjourney task changed during synchronization")
 	won := false
 	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		result := tx.Model(midjourney).Where("status = ?", fromStatus).Select("*").Updates(midjourney)
+		result := tx.Model(midjourney).Where("status = ? AND channel_id = ? AND submit_time = ?", source.Status, source.ChannelId, source.SubmitTime).Select("*").Updates(midjourney)
 		if result.Error != nil {
 			return result.Error
 		}

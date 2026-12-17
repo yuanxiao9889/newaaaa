@@ -105,6 +105,24 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			assert.True(t, CurrentRequestPolicy().RetryCycleEnabled)
 			assert.True(t, CurrentRequestPolicy().RetryTimeBudgetEnabled)
 			assert.Equal(t, 60, CurrentRequestPolicy().RetryTimeBudgetSeconds)
+			textOptions := map[string]string{
+				"TextStreamPingEnabled": "false", "TextStreamPingSeconds": "8", "TextStreamIdleSeconds": "22",
+				"TextStreamRetrySeconds": "17", "TextStreamMaxRetries": "0",
+			}
+			require.NoError(t, UpdateRequestPolicyOptions(textOptions))
+			loadOptionsFromDatabase()
+			loadOptionsFromDatabase()
+			expected := TextStreamPolicy{PingEnabled: false, PingSeconds: 8, IdleSeconds: 22, RetrySeconds: 17, MaxRetries: 0}
+			assert.Equal(t, expected, CurrentRequestPolicy().TextStream)
+			for key, bad := range map[string]string{
+				"TextStreamPingEnabled": "bad", "TextStreamPingSeconds": "0", "TextStreamIdleSeconds": "3601",
+				"TextStreamRetrySeconds": "1.5", "TextStreamMaxRetries": "100",
+			} {
+				assert.Error(t, UpdateRequestPolicyOptions(map[string]string{key: bad, "RetryTimes": "11"}))
+			}
+			loadOptionsFromDatabase()
+			assert.Equal(t, expected, CurrentRequestPolicy().TextStream)
+			assert.Equal(t, 2, CurrentRequestPolicy().RetryTimes)
 			for _, minutes := range []int{10, 20, 30, 60} {
 				require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"ImageInputRetentionMinutes": strconv.Itoa(minutes)}))
 				loadOptionsFromDatabase()

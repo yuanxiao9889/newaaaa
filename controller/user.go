@@ -252,6 +252,10 @@ func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBu
 }
 
 func Register(c *gin.Context) {
+	registerAccount(c, "")
+}
+
+func registerAccount(c *gin.Context, canvasOrigin string) {
 	if !common.RegisterEnabled {
 		common.ApiErrorT(c, "New user registration has been disabled by administrator")
 		return
@@ -329,19 +333,34 @@ func Register(c *gin.Context) {
 		return
 	}
 
+	// Only committed accounts count, even when optional token setup fails.
+	service.ObserveRegistration(c.ClientIP(), cleanUser.Email, cleanUser.Id)
+	// Optional setup must not turn a committed desktop signup into a retry.
+	setupError := initializeRegistrationToken(c, &cleanUser)
+	if canvasOrigin != "" {
+		common.DeleteKey(cleanUser.Email, common.EmailVerificationPurpose)
+		finishCanvasRegistration(c, &cleanUser, canvasOrigin)
+		return
+	}
+	if setupError != "" {
+		common.ApiErrorT(c, setupError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
+}
+
+func initializeRegistrationToken(c *gin.Context, cleanUser *model.User) string {
 	// 获取插入后的用户ID
 	var insertedUser model.User
 	if err := model.DB.Where("username = ?", cleanUser.Username).First(&insertedUser).Error; err != nil {
-		common.ApiErrorT(c, "User registration failed or user ID retrieval failed")
-		return
+		return "User registration failed or user ID retrieval failed"
 	}
 	// 生成默认令牌
 	if constant.GenerateDefaultToken {
 		key, err := common.GenerateKey()
 		if err != nil {
-			common.ApiErrorT(c, "Failed to generate default token")
 			common.SysLog(common.LogText("failed to generate token key: %s", err.Error()))
-			return
+			return "Failed to generate default token"
 		}
 		// 生成默认令牌
 		token := model.Token{
@@ -360,16 +379,11 @@ func Register(c *gin.Context) {
 			token.Group = "auto"
 		}
 		if err := token.Insert(); err != nil {
-			common.ApiErrorT(c, "Failed to create default token")
-			return
+			return "Failed to create default token"
 		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
-	return
+	return ""
 }
 
 func GetAllUsers(c *gin.Context) {

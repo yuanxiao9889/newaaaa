@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,15 @@ func RelayMidjourneyImage(c *gin.Context) {
 			"error": "image_not_available",
 		})
 		return
+	}
+	if candidate := c.Query("candidate"); candidate != "" {
+		idx, err := strconv.Atoi(candidate)
+		var props dto.Properties
+		if err != nil || common.UnmarshalJsonStr(midjourneyTask.Properties, &props) != nil || idx < 1 || idx > len(props.ImageUrls) || idx > 4 || props.PublicID == "" {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		midjourneyTask.ImageUrl = props.ImageUrls[idx-1]
 	}
 	var httpClient *http.Client
 	var proxy string
@@ -187,6 +197,9 @@ func coverMidjourneyTaskDto(c *gin.Context, originTask *model.Midjourney) (midjo
 		midjourneyTask.VideoUrl = originTask.VideoUrl
 	}
 	midjourneyTask.Status = originTask.Status
+	if originTask.Status == model.MidjourneyRetrying {
+		midjourneyTask.Status = "SUBMITTED"
+	}
 	midjourneyTask.FailReason = originTask.UserFailReason()
 	midjourneyTask.Action = originTask.Action
 	midjourneyTask.Description = originTask.Description
@@ -212,6 +225,22 @@ func coverMidjourneyTaskDto(c *gin.Context, originTask *model.Midjourney) (midjo
 		var properties dto.Properties
 		err := common.Unmarshal([]byte(originTask.Properties), &properties)
 		if err == nil {
+			if properties.PublicID != "" && len(properties.ImageUrls) > 0 {
+				for i, link := range properties.ImageUrls {
+					if setting.MjForwardUrlEnabled {
+						if midjourneyTask.ImageUrl == "" {
+							break
+						}
+						link = midjourneyTask.ImageUrl + "&candidate=" + strconv.Itoa(i+1)
+					}
+					midjourneyTask.ImageUrls = append(midjourneyTask.ImageUrls, link)
+				}
+				if len(midjourneyTask.ImageUrls) > 1 {
+					midjourneyTask.ImageUrl = ""
+				}
+			}
+			properties.ImageUrls = nil
+			properties.PublicID = ""
 			midjourneyTask.Properties = &properties
 		}
 	}
@@ -320,7 +349,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		})
 		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, midjourneyTask.Quota)
 		model.UpdateChannelUsedQuota(billingChannelID, midjourneyTask.Quota)
-		insertMidjourneyAsyncTask(midjourneyTask, info, priceData)
+		insertMidjourneyAsyncTask(midjourneyTask, info, priceData, nil, nil)
 	}
 	if !accepted {
 		service.WriteMidjourneyError(c, midjResponse, mjResp.StatusCode, info)
@@ -352,10 +381,11 @@ func RelayMidjourneyTaskImageSeed(c *gin.Context) *dto.MidjourneyResponse {
 	if channel.Status != common.ChannelStatusEnabled {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, i18n.T(c, i18n.MsgRelayTaskChannelDisabled))
 	}
-	c.Set("channel_id", originTask.ChannelId)
-	c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
-
-	requestURL := getMjRequestPath(c.Request.URL.String())
+	id, err := originTask.UpstreamID()
+	if err != nil || middleware.SetupContextForSelectedChannel(c, channel, "") != nil {
+		return service.MidjourneyErrorWrapper(constant.MjRequestError, "get_channel_info_failed")
+	}
+	requestURL := strings.Replace(getMjRequestPath(c.Request.URL.String()), "/task/"+url.PathEscape(taskId)+"/", "/task/"+url.PathEscape(id)+"/", 1)
 	fullRequestURL := fmt.Sprintf("%s%s", channel.GetBaseURL(), requestURL)
 	midjResponseWithStatus, _, err := service.DoMidjourneyHttpRequest(c, time.Second*30, fullRequestURL)
 	if err != nil {
@@ -440,7 +470,27 @@ func RelayMidjourneyTask(c *gin.Context, relayMode int) *dto.MidjourneyResponse 
 	return nil
 }
 
+// MidjourneySubmission owns one reservation for the entire channel selection
+// loop. A successful settlement makes the deferred refund a no-op.
+type MidjourneySubmission struct {
+	Cycle     service.ChannelRetryCycle
+	startedAt time.Time
+	billing   *service.BillingSession
+}
+
+func (s *MidjourneySubmission) Refund(c *gin.Context) {
+	if s.billing != nil {
+		s.billing.Refund(c)
+	}
+}
+
 func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dto.MidjourneyResponse {
+	var submission MidjourneySubmission
+	defer submission.Refund(c)
+	return submission.Submit(c, relayInfo)
+}
+
+func (s *MidjourneySubmission) Submit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dto.MidjourneyResponse {
 	consumeQuota := true
 	var midjRequest dto.MidjourneyRequest
 	err := common.UnmarshalBodyReusable(c, &midjRequest)
@@ -474,44 +524,32 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		midjRequest.Action = constant.MjActionBlend
 	} else if relayInfo.RelayMode == relayconstant.RelayModeMidjourneyUpload { //绘画任务，此类任务可重复
 		midjRequest.Action = constant.MjActionUpload
-	} else if midjRequest.TaskId != "" { //放大、变换任务，此类任务，如果重复且已有结果，远端api会直接返回最终结果
-		mjId := ""
-		if relayInfo.RelayMode == relayconstant.RelayModeMidjourneyChange {
-			if midjRequest.TaskId == "" {
-				return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_id_is_required")
-			} else if midjRequest.Action == "" {
+	}
+	if midjRequest.TaskId != "" || relayInfo.RelayMode == relayconstant.RelayModeMidjourneySimpleChange ||
+		relayInfo.RelayMode == relayconstant.RelayModeMidjourneyChange || relayInfo.RelayMode == relayconstant.RelayModeMidjourneyModal {
+		mjId := midjRequest.TaskId
+		switch relayInfo.RelayMode {
+		case relayconstant.RelayModeMidjourneyChange:
+			if midjRequest.Action == "" {
 				return service.MidjourneyErrorWrapper(constant.MjRequestError, "action_is_required")
-			} else if midjRequest.Index == 0 {
+			}
+			if midjRequest.Index == 0 {
 				return service.MidjourneyErrorWrapper(constant.MjRequestError, "index_is_required")
 			}
-			//action = midjRequest.Action
-			mjId = midjRequest.TaskId
-		} else if relayInfo.RelayMode == relayconstant.RelayModeMidjourneySimpleChange {
-			if midjRequest.Content == "" {
-				return service.MidjourneyErrorWrapper(constant.MjRequestError, "content_is_required")
-			}
+		case relayconstant.RelayModeMidjourneySimpleChange:
 			params := service.ConvertSimpleChangeParams(midjRequest.Content)
-			if params == nil {
+			if params == nil || (mjId != "" && mjId != params.TaskId) {
 				return service.MidjourneyErrorWrapper(constant.MjRequestError, "content_parse_failed")
 			}
 			mjId = params.TaskId
 			midjRequest.Action = params.Action
-		} else if relayInfo.RelayMode == relayconstant.RelayModeMidjourneyModal {
-			//if midjRequest.MaskBase64 == "" {
-			//	return service.MidjourneyErrorWrapper(constant.MjRequestError, "mask_base64_is_required")
-			//}
-			mjId = midjRequest.TaskId
+			c.Set("mj_simple_change", true)
+		case relayconstant.RelayModeMidjourneyModal:
 			midjRequest.Action = constant.MjActionModal
-		} else if relayInfo.RelayMode == relayconstant.RelayModeMidjourneyVideo {
-			midjRequest.Action = constant.MjActionVideo
-			if midjRequest.TaskId == "" {
-				return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_id_is_required")
-			} else if midjRequest.Action == "" {
-				return service.MidjourneyErrorWrapper(constant.MjRequestError, "action_is_required")
-			}
-			mjId = midjRequest.TaskId
 		}
-
+		if mjId == "" {
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_id_is_required")
+		}
 		originTask := model.GetByMJId(relayInfo.UserId, mjId)
 		if originTask == nil {
 			return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_not_found")
@@ -521,6 +559,11 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 					return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_status_not_success")
 				}
 			}
+			id, err := originTask.UpstreamID()
+			if err != nil || originTask.Status == model.MidjourneyRetrying {
+				return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_status_not_success")
+			}
+			c.Set("mj_upstream_task_id", id)
 			channel, err := model.GetChannelById(originTask.ChannelId, true)
 			if err != nil {
 				return service.MidjourneyErrorWrapper(constant.MjRequestError, "get_channel_info_failed")
@@ -528,19 +571,20 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			if channel.Status != common.ChannelStatusEnabled {
 				return service.MidjourneyErrorWrapper(constant.MjRequestError, i18n.T(c, i18n.MsgRelayTaskChannelDisabled))
 			}
+			if strings.TrimRight(channel.GetBaseURL(), "/") == service.XinfengBase {
+				var props dto.Properties
+				if common.UnmarshalJsonStr(originTask.Properties, &props) != nil || props.PublicID == "" {
+					return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_not_found")
+				}
+				c.Set("mj_upstream_task_id", props.PublicID)
+				c.Request = c.Request.WithContext(service.WithXinfengParent(c.Request.Context(), originTask.Prompt))
+			}
 			if channelErr := middleware.SetupContextForSelectedChannel(c, channel, relayInfo.OriginModelName); channelErr != nil {
 				return service.MidjourneyErrorWrapper(constant.MjRequestError, "get_channel_info_failed")
 			}
 			logger.LogDebug(c, "Midjourney action uses origin channel: id=%s, base_url=%s", strconv.Itoa(originTask.ChannelId), channel.GetBaseURL())
 		}
 		midjRequest.Prompt = originTask.Prompt
-
-		//if channelType == common.ChannelTypeMidjourneyPlus {
-		//	// plus
-		//} else {
-		//	// 普通版渠道
-		//
-		//}
 	}
 
 	if midjRequest.Action == constant.MjActionInPaint || midjRequest.Action == constant.MjActionCustomZoom {
@@ -567,17 +611,35 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 
-	var billing *service.BillingSession
 	if consumeQuota {
-		var quotaErr *dto.MidjourneyResponse
-		billing, quotaErr = service.PreConsumeMidjourneyTaskBilling(c, relayInfo, priceData.Quota)
-		if quotaErr != nil {
-			return quotaErr
+		if s.billing == nil {
+			var quotaErr *dto.MidjourneyResponse
+			s.billing, quotaErr = service.PreConsumeMidjourneyTaskBilling(c, relayInfo, priceData.Quota)
+			if quotaErr != nil {
+				return quotaErr
+			}
+		} else if err := s.billing.ReserveBeforeSubmit(priceData.Quota); err != nil {
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "pre_consume_quota_failed")
 		}
-		defer billing.Refund(c)
 	}
 
+	constraints := service.GetChannelConstraints(c)
+	_, pinned, _ := constraints.ResolvedPin()
+	canReplay := !pinned && !service.ShouldSkipRetryAfterChannelAffinityFailure(c) &&
+		service.IndependentMidjourneyRequest(relayInfo.RelayMode, &midjRequest)
+	c.Set("mj_capture_submit", canReplay)
+	if s.startedAt.IsZero() {
+		if canReplay {
+			c.Set("mj_independent", true)
+			service.InitializeMediaRetry(c, relayInfo)
+		}
+		s.startedAt = time.Now()
+		s.Cycle = service.MidjourneyRetryCycle(service.MediaRetry(c), s.startedAt)
+	}
 	service.AppendUsedChannel(c, c.GetInt("channel_id"))
+	if err := service.BeginMediaRetryDispatch(c); err != nil {
+		return service.MidjourneyErrorWrapper(constant.MjRequestError, "retry_budget_exhausted")
+	}
 	service.RequestPolicy(c).BeginAttempt(&model.Channel{Id: c.GetInt("channel_id")}, relayInfo.UsingGroup)
 	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	accepted := service.RecordMidjourneyPolicyResponse(c, midjResponseWithStatus, err)
@@ -586,7 +648,6 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	}
 	midjResponse := &midjResponseWithStatus.Response
 	if midjResponse.UpstreamQuotaExhausted {
-		// Refund this attempt before the controller can submit on another channel.
 		// No task was accepted, so do not persist a task or write a response yet.
 		return midjResponse
 	}
@@ -627,6 +688,9 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 				common.GetContextKeyString(c, constant.ContextKeyChannelKey), true), "No available account instance")
 			service.RequestPolicy(c).AddEvent(service.PolicyEvent{ChannelID: midjourneyTask.ChannelId, Decision: service.PolicyDecision{Action: "stop", Reason: "task_failed", Source: "upstream"}, Health: "channel_disable_requested"})
 		}
+	}
+	if midjResponse.RetryableRejection {
+		return midjResponse
 	}
 	if !accepted {
 		// Rejected submissions are terminal; do not poll them as queued jobs.
@@ -679,7 +743,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			Description: "insert_midjourney_task_failed",
 		}
 	}
-	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(relayInfo, midjourneyTask, billingPrepared, billing)
+	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(relayInfo, midjourneyTask, billingPrepared, s.billing)
 	if billingErr != nil {
 		common.SysLog(common.LogText("error settling Midjourney quota: %s", billingErr.Error()))
 	}
@@ -710,7 +774,22 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, midjourneyTask.Quota)
 		model.UpdateChannelUsedQuota(billingChannelID, midjourneyTask.Quota)
 		if midjResponse.Code == 1 || midjResponse.Code == 22 {
-			insertMidjourneyAsyncTask(midjourneyTask, relayInfo, priceData)
+			var retry *model.MidjourneyRetryState
+			if canReplay && midjourneyTask.Progress != "100%" {
+				body, _ := c.Get("mj_submit_body")
+				if payload, ok := body.([]byte); ok {
+					retry = &model.MidjourneyRetryState{
+						Path: getMjRequestPath(c.Request.URL.Path), Body: payload, Filters: constraints.Filters,
+						StartedAtMS: s.startedAt.UnixMilli(), CycleStart: s.Cycle.Start, HD: c.GetBool("mj_hd"),
+					}
+					for _, used := range c.GetStringSlice("use_channel") {
+						if id, err := strconv.Atoi(used); err == nil {
+							retry.Tried = append(retry.Tried, id)
+						}
+					}
+				}
+			}
+			insertMidjourneyAsyncTask(midjourneyTask, relayInfo, priceData, retry, service.MediaRetry(c))
 		}
 	}
 
@@ -766,7 +845,7 @@ func getMjRequestPath(path string) string {
 	return requestURL
 }
 
-func insertMidjourneyAsyncTask(mjTask *model.Midjourney, relayInfo *relaycommon.RelayInfo, priceData types.PriceData) {
+func insertMidjourneyAsyncTask(mjTask *model.Midjourney, relayInfo *relaycommon.RelayInfo, priceData types.PriceData, retry *model.MidjourneyRetryState, media *model.MediaRetryState) {
 	if mjTask == nil || mjTask.MjId == "" {
 		return
 	}
@@ -780,6 +859,8 @@ func insertMidjourneyAsyncTask(mjTask *model.Midjourney, relayInfo *relaycommon.
 	if asyncTask == nil {
 		return
 	}
+	asyncTask.PrivateData.MidjourneyRetry = retry
+	asyncTask.PrivateData.MediaRetry = media
 	if err := asyncTask.Insert(); err != nil {
 		common.SysLog(fmt.Sprintf("insert midjourney async task failed: %s, %s", mjTask.MjId, err.Error()))
 	}

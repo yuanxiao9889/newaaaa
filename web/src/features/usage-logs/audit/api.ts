@@ -43,6 +43,7 @@ export interface AuditLog {
   other: Record<string, unknown> | null
 }
 export interface AuditFilters {
+  action?: 'registration.burst'
   p: number
   page_size: number
   start_timestamp?: number

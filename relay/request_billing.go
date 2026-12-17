@@ -84,6 +84,9 @@ func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, api
 	apiErr = service.NormalizeViolationFeeError(apiErr)
 	if info.Billing != nil {
 		info.Billing.Refund(c)
+		if c != nil && c.GetBool("agent_receipt") {
+			c.Set("agent_billing", "refund_requested")
+		}
 	}
 	service.ChargeViolationFeeIfNeeded(c, info, apiErr)
 	return apiErr

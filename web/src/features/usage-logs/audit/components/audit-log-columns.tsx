@@ -65,6 +65,17 @@ export function useAuditLogColumns(
               .join(' · ')
           },
           cell: ({ row, getValue }) => {
+            if (row.original.action === 'registration.burst') {
+              return (
+                <div className='max-w-80 text-sm leading-5 whitespace-normal'>
+                  <span
+                    aria-hidden='true'
+                    className='bg-warning me-2 inline-block size-2 rounded-full'
+                  />
+                  {getValue<string>()}
+                </div>
+              )
+            }
             const operation = buildAuditDetails(row.original, t).operation
             if (!operation) {
               return (
@@ -162,21 +173,28 @@ export function useAuditLogColumns(
         accessorKey: 'success',
         header: t('Result'),
         size: 82,
-        cell: ({ row }) => (
-          <StatusBadge
-            label={
-              isChannelDisableAudit(row.original)
-                ? t('Disabled')
-                : t(row.original.success ? 'Success' : 'Failed')
-            }
-            variant={
-              isChannelDisableAudit(row.original) || !row.original.success
-                ? 'danger'
-                : 'success'
-            }
-            copyable={false}
-          />
-        ),
+        cell: ({ row }) =>
+          row.original.action === 'registration.burst' ? (
+            <StatusBadge
+              label={t('Registration risk')}
+              variant='warning'
+              copyable={false}
+            />
+          ) : (
+            <StatusBadge
+              label={
+                isChannelDisableAudit(row.original)
+                  ? t('Disabled')
+                  : t(row.original.success ? 'Success' : 'Failed')
+              }
+              variant={
+                isChannelDisableAudit(row.original) || !row.original.success
+                  ? 'danger'
+                  : 'success'
+              }
+              copyable={false}
+            />
+          ),
         meta: { label: t('Result'), mobileBadge: true },
       },
       {

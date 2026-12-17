@@ -35,7 +35,10 @@ import {
 } from '@/features/pricing/lib/billing-expr'
 import { formatBillingCondition } from '@/features/pricing/lib/billing-expression/condition-display'
 import { compileBillingExpression } from '@/features/pricing/lib/billing-expression/parser'
-import type { BillingUsageSchema, FixedPriceUnit } from '@/features/pricing/types'
+import type {
+  BillingUsageSchema,
+  FixedPriceUnit,
+} from '@/features/pricing/types'
 
 import { formatPricingNumber } from './pricing-format'
 

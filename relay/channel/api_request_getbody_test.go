@@ -416,20 +416,22 @@ func runGoAwayAfterFirstRequestServer(ln net.Listener) <-chan h2ServerResult {
 
 			if attempt == 0 {
 				err = framer.WriteGoAway(0, http2.ErrCodeNo, nil)
-				conn.Close()
-				if err != nil {
-					res.err = err
-					return
-				}
-				continue
+			} else {
+				err = writeH2TestResponse(framer, streamID)
 			}
-
-			err = writeH2TestResponse(framer, streamID)
+			// Closing with unread SETTINGS ACK or RST_STREAM frames can reset
+			// the TCP connection before the client sees GOAWAY or the response.
+			// Drain under the deadline set by acceptH2TestConnection.
+			if tcpConn, ok := conn.(*net.TCPConn); ok && err == nil {
+				if err = tcpConn.CloseWrite(); err == nil {
+					_, err = io.Copy(io.Discard, tcpConn)
+				}
+			}
 			conn.Close()
 			if err != nil {
 				res.err = err
+				return
 			}
-			return
 		}
 	}()
 	return resCh

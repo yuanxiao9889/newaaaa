@@ -58,6 +58,11 @@ func TestModelRateLimitStreamFailuresDoNotConsumeSuccessLimit(t *testing.T) {
 				}
 				router := gin.New()
 				router.GET("/:outcome", handler, func(c *gin.Context) {
+					if c.Param("outcome") == "disconnected" {
+						common.SetContextKey(c, constant.ContextKeyTextStreamFailed, true)
+						c.Data(http.StatusOK, "text/event-stream", []byte(": PING\n\n"))
+						return
+					}
 					status := relaycommon.NewStreamStatus()
 					if c.Param("outcome") == "failed" {
 						status.MarkFailed("server_error", "", 0)
@@ -71,6 +76,7 @@ func TestModelRateLimitStreamFailuresDoNotConsumeSuccessLimit(t *testing.T) {
 				if totalLimit > 0 {
 					assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/failed", "127.0.0.1:1000").Code)
 				} else {
+					assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/disconnected", "127.0.0.1:1000").Code)
 					assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/completed", "127.0.0.1:1000").Code)
 				}
 				assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/completed", "127.0.0.1:1000").Code)

@@ -1,6 +1,11 @@
 package controller
 
 import (
+	"net/http"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -140,6 +145,11 @@ func (d taskPluginSubmitDiagnostics) failed(stage, reason string, taskErr *dto.T
 		status = taskErr.StatusCode
 		local = taskErr.LocalError
 	}
+	// Local validation failures bypass processChannelError. Record only the
+	// final rejection, without marking the provider unhealthy or creating a task.
+	if stage == "submit" && !durable && local && code == "plugin_request_invalid" && status == http.StatusBadRequest {
+		d.recordPreparationError(taskErr)
+	}
 	logger.LogDebug(
 		d.context,
 		"task_plugin subsystem=submit event=failed generation=%d plugin=%q stage=%q reason=%q code=%q status=%d local=%t durable=%t",
@@ -152,6 +162,30 @@ func (d taskPluginSubmitDiagnostics) failed(stage, reason string, taskErr *dto.T
 		local,
 		durable,
 	)
+}
+
+func (d taskPluginSubmitDiagnostics) recordPreparationError(taskErr *dto.TaskError) {
+	c := d.context
+	if !constant.ErrorLogEnabled || c.GetBool(suppressRelayErrorLogContextKey) ||
+		c.Request == nil || c.Request.URL.Path != "/v1/videos" || c.Request.Method != http.MethodPost ||
+		c.GetInt("id") == 0 || c.GetBool(asyncImageWorkerContextKey) {
+		return
+	}
+	elapsed := time.Duration(0)
+	if started := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime); !started.IsZero() {
+		elapsed = max(0, time.Since(started))
+	}
+	public := publicTaskError(taskErr, common.PublicErrorSensitiveValues(c)...)
+	other := model.NewLogOther()
+	other.SetPublic("request_path", c.Request.URL.Path)
+	other.SetPublic("status_code", public.StatusCode)
+	other.SetPublic("error_code", public.Code)
+	other.SetAdmin("stage", "prepare_video_submission")
+	other.SetAdmin("elapsed_ms", elapsed.Milliseconds())
+	other.SetAdmin("plugin", d.pluginKey)
+	model.RecordErrorLog(c, c.GetInt("id"), common.GetContextKeyInt(c, constant.ContextKeyChannelId),
+		c.GetString("original_model"), c.GetString("token_name"), public.Message, c.GetInt("token_id"),
+		int(elapsed.Seconds()), false, c.GetString("group"), other)
 }
 
 func (d taskPluginSubmitDiagnostics) reserve(event string, quota int) {

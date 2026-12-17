@@ -1004,7 +1004,7 @@ func TestSweepTimedOutTasksAtTheDefaultDeadline(t *testing.T) {
 	require.NoError(t, model.DB.Create(running).Error)
 	stuck := makeTask(userID, 0, taskQuota, 0, BillingSourceWallet, 0)
 	stuck.TaskID = "running_for_73_hours"
-	stuck.Progress = "50%"
+	stuck.Progress = "100%"
 	stuck.SubmitTime = time.Now().Add(-73 * time.Hour).Unix()
 	require.NoError(t, model.DB.Create(stuck).Error)
 
@@ -1012,6 +1012,7 @@ func TestSweepTimedOutTasksAtTheDefaultDeadline(t *testing.T) {
 	constant.TaskTimeoutMinutes = 4320
 	t.Cleanup(func() { constant.TaskTimeoutMinutes = previousTimeout })
 
+	sweepTimedOutTasks(context.Background())
 	sweepTimedOutTasks(context.Background())
 
 	var reloadedRunning, reloadedStuck model.Task
@@ -1172,6 +1173,11 @@ func TestUpdateVideoSingleTaskPollClassification(t *testing.T) {
 		wantUnchanged bool
 	}{
 		{
+			name:       "running video at 100 percent is not complete",
+			statusCode: http.StatusOK, parse: &relaycommon.TaskInfo{Status: model.TaskStatusInProgress, Progress: "100%"},
+			wantStatus: model.TaskStatusInProgress,
+		},
+		{
 			name:          "status query deadline keeps the accepted task pending",
 			fetchErr:      context.DeadlineExceeded,
 			maxFailures:   3,
@@ -1308,6 +1314,9 @@ func TestUpdateVideoSingleTaskPollClassification(t *testing.T) {
 			var persisted model.Task
 			require.NoError(t, model.DB.First(&persisted, task.ID).Error)
 			assert.EqualValues(t, testCase.wantStatus, persisted.Status)
+			if testCase.parse != nil && testCase.parse.Progress == "100%" && testCase.wantStatus == model.TaskStatusInProgress {
+				assert.Equal(t, "99%", persisted.Progress)
+			}
 			assert.Equal(t, testCase.wantFailures, persisted.PrivateData.PollFailures)
 			if testCase.wantUnchanged {
 				assert.Empty(t, persisted.FailReason)

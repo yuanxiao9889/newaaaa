@@ -137,9 +137,11 @@ func main() {
 	service.StartAsyncImageCleanupLoop()
 	service.StartMidjourneyUploadCleanupLoop()
 	service.StartTransferResponseCleanup()
+	service.CurrentBridgeTraffic() // Warm the non-blocking admission cache.
 	if err := service.InitReferenceUploads(); err != nil {
 		common.SysError("reference upload acceleration is disabled: invalid configuration or unavailable cache directory")
 	}
+	controller.StartAgentReceipts()
 	controller.StartInternalAsyncImageWorkerLoop()
 	controller.StartAsyncAudioWorkerLoop()
 

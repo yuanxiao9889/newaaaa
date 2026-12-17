@@ -17,6 +17,7 @@ function meter(t, milliseconds, expected) {
     else globalThis.utils = original;
   });
   globalThis.utils = {
+    uuid: () => '7c6d7a91-cc2e-41ad-b61d-a405854d9083',
     base64: value => Buffer.from(value).toString('base64'),
     hmacSHA256: (value, key) => createHmac('sha256', key).update(value).digest('hex'),
     fetch({ headers }) {
@@ -61,10 +62,21 @@ test('invalid measurements stop submission', t => {
   meter(t, 5000, videos);
   for (const ms of [0, -5, 1.2, Infinity, '2000', 46000, undefined]) {
     globalThis.utils.fetch = () => ({ status: 200, body: { milliseconds: ms } });
-    assert.throws(() => plugin.buildSubmitRequest(input), /reference/);
+    assert.throws(() => plugin.buildSubmitRequest(input), /Invalid parameter: .*未提交生成，未扣费/);
   }
   globalThis.utils.fetch = () => ({ status: 503, body: { milliseconds: 5000 } });
-  assert.throws(() => plugin.buildSubmitRequest(input), /Could not measure/);
+  assert.throws(() => plugin.buildSubmitRequest(input), /暂时无法检测/);
+  globalThis.utils.fetch = () => { throw Error('timed out https://private.example/?token=secret'); };
+  assert.throws(() => plugin.buildSubmitRequest(input), err =>
+    err.message.includes('未提交生成，未扣费') && !/secret|timed out|private/.test(err.message));
+  const id = 'a13a33d5-4941-43e5-92f2-956add581524';
+  globalThis.utils.fetch = ({headers}) => {
+    assert.equal(headers['X-Meter-Submission'], id);
+    return {status:422, body:{error:'deadline'}};
+  };
+  assert.throws(() => plugin.buildSubmitRequest({...input, requestHeaders:{'Idempotency-Key':id}}), /耗时过长.*检测编号/);
+  globalThis.utils.fetch = () => ({status:200, body:{milliseconds:45000}});
+  assert.equal(plugin.buildSubmitRequest(input).action, 'image_to_video-ref-45');
 });
 test('invalid requests and duplicate references are rejected', () => {
   for (const patch of [{ resolution: '4k' }, { duration: 46 }, { duration: -1 }, { ratio: 'adaptive' }, { draft: true },

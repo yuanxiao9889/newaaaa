@@ -102,6 +102,18 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	return PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}
 }
 
+// A ping alone commits HTTP 200 without starting a generation. A transport
+// failure, however, cannot establish that the provider rejected the request.
+func CanRetryTextStream(c *gin.Context, info *relaycommon.RelayInfo, err *types.NewAPIError) bool {
+	if c.Request.Context().Err() != nil || info.StreamStatus != nil || info.ReceivedResponseCount > 0 || info.SendResponseCount > 0 || info.HasSendResponse() {
+		return false
+	}
+	var rejection *upstreamFailure
+	return errors.As(err, &rejection) && rejection.statusCode >= 400 && rejection.statusCode <= 599 &&
+		rejection.statusCode != http.StatusRequestTimeout && rejection.statusCode != 499 &&
+		!operation_setting.IsAlwaysSkipRetryStatusCode(rejection.statusCode)
+}
+
 func ShouldRetryRelayError(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
 	return DecideRelayRetry(c, openaiErr, retryTimes).Action == "retry"
 }

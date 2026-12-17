@@ -2,10 +2,10 @@ const MODEL = "seed-audio-1.5";
 const TOKENMEI = "doubao-seed-audio-1.5-261128";
 const TTS = "seed-tts-3.0";
 export const meta = {
-  apiVersion: 1, key: "mai-seed-audio", name: "MAI Seed Audio", version: "1.2.0",
+  apiVersion: 1, key: "mai-seed-audio", name: "MAI Seed Audio", version: "1.2.1",
   author: { name: "OOpii" }, baseUrl: "https://api.mai-token.com", auth: "api_key",
   models: [MODEL, TTS], fetchMode: "per_task", upstreams: ["vendor"],
-  allowedHosts: ["seed-audio-reference-meter:8040"],
+  allowedHosts: ["seed-audio-reference-meter-v2:8040"],
   description: { en: "Text reading and multimodal dubbing with Seed Audio", zh: "使用 Seed Audio 朗读文本和生成多模态配音" },
   routes: [
     { method: "POST", path: "/mai-seed-audio/v1/audio/generations", type: "submit", decode: "generate", render: "created" },
@@ -77,23 +77,39 @@ function audioClip(body) {
   return clip && typeof clip.duration === "number" && Number.isFinite(clip.duration) && clip.duration > 0
     && Number.isSafeInteger(Math.ceil(clip.duration)) ? clip : null;
 }
-function referenceVideoSeconds(ctx, videos) {
-  if (videos[0].length > 8192) throw new Error("Reference video URL is too long");
-  const payload = utils.base64(JSON.stringify(videos));
+function referenceVideoSeconds(ctx, urls) {
+  if (urls.some(url => url.length > 8192)) throw Error("Invalid parameter: 参考视频链接过长，请重新上传。未提交生成，未扣费。");
+  const payload = utils.base64(JSON.stringify(urls));
+  const parts = payload.match(/.{1,4096}/g);
+  if (parts.length > 28) throw Error("Invalid parameter: 参考视频链接总长度过长，请减少素材。未提交生成，未扣费。");
   const timestamp = String(Math.floor(Date.now() / 1000));
   const key = utils.hmacSHA256("mai-seed-audio/media-duration/v1", ctx.apiKey);
-  const parts = payload.match(/.{1,4096}/g);
+  const trace = utils.uuid();
   const headers = {
+    "X-Meter-Trace": trace,
     "X-Meter-Time": timestamp, "X-Meter-Parts": String(parts.length),
     "X-Meter-Signature": utils.hmacSHA256(timestamp + "." + payload, key),
   };
   parts.forEach((part, index) => { headers["X-Meter-Media-" + index] = part; });
-  const response = utils.fetch({ url: "http://seed-audio-reference-meter:8040/v1/durations", method: "GET", headers });
-  const milliseconds = response.body?.milliseconds;
-  if (response.status !== 200 || !Number.isSafeInteger(milliseconds) || milliseconds <= 0 || milliseconds > 3600000) {
-    throw new Error("Could not measure the reference video duration");
+  const submission = ctx.requestHeaders?.["Idempotency-Key"];
+  if (/^[a-f0-9-]{36}$/i.test(submission || "")) headers["X-Meter-Submission"] = submission;
+  // The host maps invalid parameters to a final 400, preserving the original receipt.
+  function reject(reason) {
+    throw Error("Invalid parameter: " + reason + "。未提交生成，未扣费。检测编号 " + trace);
   }
-  return Math.ceil(milliseconds / 1000);
+  let response;
+  try {
+    response = utils.fetch({ url: "http://seed-audio-reference-meter-v2:8040/v1/durations", method: "GET", headers });
+  } catch (_) {
+    reject("暂时无法检测参考视频时长，请稍后重试");
+  }
+  const ms = response?.body?.milliseconds;
+  if (response?.status !== 200 || !Number.isSafeInteger(ms) || ms <= 0 || ms > 3600000) {
+    if (response?.body?.error === "deadline") reject("读取参考视频耗时过长，请重新上传或转为快速启动 MP4 后重试");
+    if (response?.status !== 422) reject("暂时无法检测参考视频时长，请稍后重试");
+    reject("无法读取参考视频时长，请检查链接或重新上传视频");
+  }
+  return Math.ceil(ms / 1000);
 }
 export function buildSubmitRequest(ctx) {
   const body = normalized(ctx.requestBody);

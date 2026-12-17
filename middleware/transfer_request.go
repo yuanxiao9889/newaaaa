@@ -25,6 +25,18 @@ import (
 // Called after TokenAuth and before reference materialization, quota reservation
 // or channel selection. It also surrounds asynchronous-task acceptance.
 func TransferRequestGuard(c *gin.Context) {
+	if c.Request.Method == "POST" && (c.Request.URL.Path == "/v1/responses" || c.Request.URL.Path == "/v1/chat/completions") &&
+		(c.GetHeader("X-Canvas-Receipt") != "" || strings.HasPrefix(c.GetHeader("Idempotency-Key"), "canvas-a1-assistant-") ||
+			strings.HasPrefix(c.GetHeader("Idempotency-Key"), "canvas-a1-canvas-v1-")) {
+		// Never downgrade a protected POST into an ordinary billable request if
+		// a proxy lost the ticket. The signed identity is checked by AgentTextGuard.
+		if c.GetHeader("X-Canvas-Receipt") == "" {
+			c.AbortWithStatus(403)
+			return
+		}
+		c.Next()
+		return
+	}
 	key := c.GetHeader("Idempotency-Key")
 	native, _ := c.Get(jsplugin.ContextKeyPinnedRoute)
 	pinned, _ := native.(jsplugin.PinnedRoute)
@@ -70,6 +82,7 @@ func TransferRequestGuard(c *gin.Context) {
 		transferRequestError(c, 503, "transfer_registration_unavailable", "Request registration is unavailable; do not resubmit with a new ID")
 		return
 	}
+	service.ResetReceiptPoll(c.GetInt("id"), key)
 	c.Header("X-Transfer-Execution-Id", record.ExecutionID)
 	c.Header("Cache-Control", "no-store")
 	if !owner && record.State == "input_required" && (c.GetHeader("X-New-Api-Reference-Recovery") == "1" || record.ResponseStatus == http.StatusTooEarly) {

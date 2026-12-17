@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/QuantumNous/new-api/dto"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -331,5 +332,80 @@ func TestRequestPolicyRoutingDatabaseMatrix(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Same priority, same group, warm canvas key. An upstream failure must
+// leave the other channel eligible and the single round must not wrap.
+func TestCanvasPromptCacheChannelSwitch(t *testing.T) {
+	db := modelManagementDB(t, "sqlite", "")
+	cfg := operation_setting.GetChannelAffinitySetting()
+	old := *cfg
+	before := common.MemoryCacheEnabled
+	t.Cleanup(func() { *cfg = old; common.MemoryCacheEnabled = before })
+	cfg.Enabled = true
+	cfg.SwitchOnSuccess = true
+	cfg.SessionMode = "prefer"
+	const name = "gpt-canvas-cache-test"
+	for _, id := range []int{260, 368} {
+		ch := model.Channel{Id: id, Name: fmt.Sprintf("test-%d", id), Type: constant.ChannelTypeOpenAI, Key: "test", Status: common.ChannelStatusEnabled, Models: name, Group: "default", Priority: common.GetPointer(int64(9)), Weight: common.GetPointer(uint(1))}
+		require.NoError(t, db.Create(&ch).Error)
+		require.NoError(t, ch.AddAbilities(db))
+	}
+	for i, cached := range []bool{false, true} {
+		common.MemoryCacheEnabled = cached
+		model.InitChannelCache()
+		makeCtx := func() *gin.Context {
+			ctx := newPinRetryContext()
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf("{\"prompt_cache_key\":\"oopii-v1-agent-%040x\",\"input\":\"%s\"}", i, strings.Repeat("X", 24000))))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			ctx.Set("token_id", 3)
+			common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+			return ctx
+		}
+		seed := makeCtx()
+		service.GetPreferredChannelByAffinity(seed, name, "default")
+		defer service.ClearCurrentChannelAffinityCache(seed)
+		service.RecordChannelAffinity(seed, 260)
+		ctx := makeCtx()
+		retry := &service.RetryParam{Ctx: ctx, TokenGroup: "default", ModelName: name}
+		ch, _, selectionErr := service.SelectChannelForRequest(ctx, name, retry)
+		require.Nil(t, selectionErr)
+		require.NotNil(t, ch)
+		require.Equal(t, 260, ch.Id)
+		err502 := types.NewOpenAIError(errors.New("unavailable"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
+		require.Equal(t, "retry", service.DecideRelayRetry(ctx, err502, 1).Action)
+		retry.Cycle = &service.ChannelRetryCycle{Enabled: true, SingleRound: true, History: []string{"260"}}
+		next, _, err := service.CacheGetRandomSatisfiedChannel(retry)
+		require.NoError(t, err)
+		require.NotNil(t, next)
+		require.Equal(t, 368, next.Id)
+		ctx.Set("channel_id", next.Id)
+		service.RecordChannelAffinity(ctx, 260)
+		active, ok := service.GetPreferredChannelByAffinity(makeCtx(), name, "default")
+		require.True(t, ok)
+		require.Equal(t, 368, active)
+		// Reproduce repeated successful long responses with zero cached tokens.
+		// Only a subsequent independent request may move to a peer.
+		for j := range 6 {
+			fresh := makeCtx()
+			chosen, _, failure := service.SelectChannelForRequest(fresh, name, &service.RetryParam{Ctx: fresh, TokenGroup: "default", ModelName: name})
+			require.Nil(t, failure)
+			require.NotNil(t, chosen)
+			if j == 5 {
+				require.Equal(t, 260, chosen.Id)
+				require.True(t, fresh.GetBool("canvas_cache_cold_peer"))
+				require.Equal(t, "retry", service.DecideRelayRetry(fresh, err502, 1).Action)
+				break
+			}
+			require.Equal(t, 368, chosen.Id)
+			fresh.Set("channel_id", chosen.Id)
+			service.ObserveChannelAffinityUsageCacheFromContext(fresh, &kitdto.Usage{PromptTokens: 27000}, "")
+			service.RecordChannelAffinity(fresh, chosen.Id)
+		}
+		retry.Cycle.History = append(retry.Cycle.History, "368")
+		exhausted, _, err := service.CacheGetRandomSatisfiedChannel(retry)
+		require.NoError(t, err)
+		require.Nil(t, exhausted)
 	}
 }

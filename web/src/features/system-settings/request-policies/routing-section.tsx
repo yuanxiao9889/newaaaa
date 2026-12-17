@@ -41,6 +41,7 @@ import {
   routingPolicyOptions,
   type RoutingPolicyFormValues,
 } from './routing-form'
+import { TextStreamSection } from './text-stream-section'
 import { useSavePolicy } from './use-save-policy'
 
 export function RoutingPolicySection() {
@@ -49,6 +50,7 @@ export function RoutingPolicySection() {
     queryKey: ['request-policy'],
     queryFn: getPolicyConfig,
     staleTime: Infinity,
+    refetchOnMount: 'always',
   })
   if (query.isPending) return <LoadingState />
   if (query.isError) {
@@ -86,12 +88,13 @@ function RoutingPolicyEditor(props: { config: PolicyConfig }) {
 
   const save = async (submitted: RoutingPolicyFormValues) => {
     const next = routingPolicyOptions(submitted)
+    const baseline = routingPolicyOptions(defaults)
     next.AutomaticRetryStatusCodes = parseHttpStatusCodeRules(
       next.AutomaticRetryStatusCodes
     ).normalized
     const delta = Object.fromEntries(
       Object.entries(next).filter(([key, value]) => {
-        const previous = props.config.options[key]
+        const previous = props.config.options[key] ?? baseline[key]
         if (key === 'channel_affinity_setting.rules') {
           return (
             JSON.stringify(JSON.parse(value)) !==
@@ -146,6 +149,7 @@ function RoutingPolicyEditor(props: { config: PolicyConfig }) {
             )}
           />
           <RetrySection />
+          <TextStreamSection stats={props.config.text_stream_stats} />
           {mutation.isError ? (
             <p role='alert' className='text-destructive text-sm'>
               {mutation.error.message}

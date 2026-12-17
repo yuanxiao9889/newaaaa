@@ -397,6 +397,56 @@ export function buildAuditDetails(
   const op = isAuditDetailObject(metadata.op) ? metadata.op : {}
   const action = typeof op.action === 'string' ? op.action : entry.action || ''
   const params = isAuditDetailObject(op.params) ? { ...op.params } : {}
+  if (action === 'registration.burst') {
+    const rules = {
+      same_source: t('Same source in 10 minutes'),
+      multiple_sources: t('Multiple sources in 10 minutes'),
+      hourly_volume: t('All signups in 1 hour'),
+    }
+    const rule = params.rule
+    if (
+      rule === 'same_source' ||
+      rule === 'multiple_sources' ||
+      rule === 'hourly_volume'
+    ) {
+      const values = {
+        same_source: params.same_source,
+        multiple_sources: params.recent,
+        hourly_volume: params.hour,
+      }
+      const amount = `${
+        String(values[rule]) + (params.capped ? '+' : '')
+      } / ${String(params.threshold)}`
+      const summary = [
+        t('Registration risk'),
+        rules[rule],
+        amount,
+        `${t('User ID')} ${String(params.user_id)}`,
+      ].join(' · ')
+      return {
+        summary,
+        actor: t('System'),
+        actorRole: '',
+        target: '',
+        authentication: '',
+        metadataUnavailable,
+        tokenOperation: undefined,
+        quotaOperation: undefined,
+        operation: undefined,
+        extra: {} as Record<string, unknown>,
+        fields: [
+          { label: t('Alert rule'), value: rules[rule] },
+          { label: t('Count / threshold'), value: amount },
+          { label: t('User ID'), value: String(params.user_id) },
+          { label: t('Sources in 10 minutes'), value: String(params.sources) },
+          {
+            label: t('Same email domain in 10 minutes'),
+            value: String(params.same_domain),
+          },
+        ],
+      }
+    }
+  }
   const tokenOperation = buildTokenAuditOperation(
     action,
     params,

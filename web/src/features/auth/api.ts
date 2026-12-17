@@ -128,6 +128,27 @@ export async function executeLogout(
   }
 }
 
+export async function exchangeCanvasRegistration(
+  flow: string,
+  switchSID?: string
+): Promise<unknown> {
+  const { data } = await api.post<ApiResponse>(
+    '/api/user/auth/canvas/exchange',
+    { canvas: flow },
+    {
+      headers: switchSID ? { 'X-Canvas-Switch': switchSID } : undefined,
+      skipAuthRefresh: true,
+      skipBusinessError: true,
+      skipErrorHandler: true,
+      timeout: 15000,
+    }
+  )
+  if (!data.success) {
+    throw new AuthOperationError('Login flow expired. Please sign in again.')
+  }
+  return data.data
+}
+
 // User logout
 export async function logout(): Promise<ApiResponse> {
   return executeLogout({

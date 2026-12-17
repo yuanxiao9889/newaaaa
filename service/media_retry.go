@@ -109,9 +109,6 @@ func InitializeMediaRetry(c *gin.Context, info *relaycommon.RelayInfo) {
 	}
 	BindMediaRetry(c, nil)
 	channelType := c.GetInt("channel_type")
-	if channelType == constant.ChannelTypeMidjourney || channelType == constant.ChannelTypeMidjourneyPlus {
-		return
-	}
 	// Transfer identity deduplicates the client request, not confirmed failed
 	// upstream attempts within that request. Dispatch decisions still require
 	// explicit rejection and keep unknown acceptance outcomes non-replayable.
@@ -119,6 +116,12 @@ func InitializeMediaRetry(c *gin.Context, info *relaycommon.RelayInfo) {
 		return
 	}
 	if info.TaskRelayInfo != nil && (info.LockedChannel != nil || info.OriginTaskID != "" || len(info.OriginTasks) > 0) {
+		return
+	}
+	if channelType == constant.ChannelTypeMidjourney || channelType == constant.ChannelTypeMidjourneyPlus {
+		if c.GetBool("mj_independent") {
+			bindChannelMediaRetry(c)
+		}
 		return
 	}
 	isMedia := info.RelayMode == relayconstant.RelayModeImagesGenerations || info.RelayMode == relayconstant.RelayModeImagesEdits || info.RelayMode == relayconstant.RelayModeVideoSubmit
@@ -150,6 +153,10 @@ func InitializeMediaRetry(c *gin.Context, info *relaycommon.RelayInfo) {
 	if !isMedia {
 		return
 	}
+	bindChannelMediaRetry(c)
+}
+
+func bindChannelMediaRetry(c *gin.Context) {
 	settings, ok := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
 	if !ok || !settings.AutoSwitchEnabled {
 		return

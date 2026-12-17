@@ -127,12 +127,23 @@ type AsyncImageAsset struct {
 	RevisedPrompt    string `json:"revised_prompt,omitempty"`
 }
 
+type MidjourneyRetryState struct {
+	StartedAtMS int64                   `json:"started_at_ms,omitempty"`
+	CycleStart  int                     `json:"cycle_start,omitempty"`
+	HD          bool                    `json:"hd,omitempty"`
+	Path        string                  `json:"path"`
+	Body        json.RawMessage         `json:"body"`
+	Tried       []int                   `json:"tried"`
+	Filters     []rootdto.ChannelFilter `json:"filters,omitempty"`
+}
+
 type TaskPrivateData struct {
-	MediaRetry        *MediaRetryState `json:"media_retry,omitempty"`
-	ReferenceAssetIDs []string         `json:"reference_asset_ids,omitempty"`
-	Key               string           `json:"key,omitempty"`
-	UpstreamTaskID    string           `json:"upstream_task_id,omitempty"` // 上游真实 task ID
-	ResultURL         string           `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
+	MidjourneyRetry   *MidjourneyRetryState `json:"midjourney_retry,omitempty"`
+	MediaRetry        *MediaRetryState      `json:"media_retry,omitempty"`
+	ReferenceAssetIDs []string              `json:"reference_asset_ids,omitempty"`
+	Key               string                `json:"key,omitempty"`
+	UpstreamTaskID    string                `json:"upstream_task_id,omitempty"` // 上游真实 task ID
+	ResultURL         string                `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
 	// A guarded generation may dispatch only once, including after worker
 	// reconstruction or restart. Empty preserves the policy for older tasks.
 	TransferExecutionID string `json:"transfer_execution_id,omitempty"`
@@ -521,8 +532,7 @@ func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
 }
 
 func FindUnfinishedTasksPastDeadline(cutoffUnix int64, limit int, expired func(*Task) bool) []*Task {
-	query := DB.Where("progress != ?", "100%").
-		Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess}).
+	query := unfinishedTasks(DB).
 		Where("submit_time <= ? OR (submit_time IS NULL AND created_at <= ?)", cutoffUnix, cutoffUnix)
 	return getTasksPastExecutionTimeout(query, limit, expired)
 }
@@ -556,11 +566,27 @@ func getTasksPastExecutionTimeout(query *gorm.DB, limit int, expired func(*Task)
 	}
 }
 
+// Progress is advisory: providers can report 100% before a final result.
+// Keep the scheduler, timeout sweep and polling batch on the same predicate.
+func unfinishedTasks(db *gorm.DB) *gorm.DB {
+	db = db.Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess})
+	if cutoff := constant.TaskPollReviewThroughID; cutoff > 0 {
+		// Before this rollout the progress predicate hid these rows. A restart
+		// must not turn that backlog into an unreviewed wallet refund batch.
+		db = db.Where("(id > ? OR progress IS NULL OR progress <> ?)", cutoff, "100%")
+	}
+	return db
+}
+
+func (t *Task) AwaitingPollReview() bool {
+	return t.ID > 0 && t.ID <= constant.TaskPollReviewThroughID && t.Progress == "100%" &&
+		t.Status != TaskStatusSuccess && t.Status != TaskStatusFailure
+}
+
 func GetAllUnFinishSyncTasks(limit int) []*Task {
 	var tasks []*Task
 	var err error
-	// get all tasks progress is not 100%
-	err = DB.Where("progress != ?", "100%").Where("status != ?", TaskStatusFailure).Where("status != ?", TaskStatusSuccess).Limit(limit).Order("id").Find(&tasks).Error
+	err = unfinishedTasks(DB).Limit(limit).Order("id").Find(&tasks).Error
 	if err != nil {
 		return nil
 	}
@@ -573,10 +599,7 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 // the scheduler skips creating a row entirely.
 func HasUnfinishedSyncTasks() bool {
 	var id int64
-	err := DB.Model(&Task{}).
-		Where("progress != ?", "100%").
-		Where("status != ?", TaskStatusFailure).
-		Where("status != ?", TaskStatusSuccess).
+	err := unfinishedTasks(DB.Model(&Task{})).
 		Limit(1).
 		Pluck("id", &id).Error
 	if err != nil || id != 0 {
@@ -831,12 +854,24 @@ func TaskCountAllUserTask(userId int, queryParams SyncTaskQueryParams) int64 {
 	return total
 }
 
+// PollProgress keeps a provider's early 100% from looking like a final result,
+// including during the first read of an older persisted task.
+func (status TaskStatus) PollProgress(progress string) string {
+	if status != TaskStatusSuccess && status != TaskStatusFailure {
+		switch strings.TrimSpace(progress) {
+		case "100", "100%":
+			return "99%"
+		}
+	}
+	return progress
+}
+
 func (t *Task) ToOpenAIVideo() *dto.OpenAIVideo {
 	openAIVideo := dto.NewOpenAIVideo()
 	openAIVideo.ID = t.TaskID
 	openAIVideo.Status = t.Status.ToVideoStatus()
 	openAIVideo.Model = t.Properties.OriginModelName
-	openAIVideo.SetProgressStr(t.Progress)
+	openAIVideo.SetProgressStr(t.Status.PollProgress(t.Progress))
 	openAIVideo.CreatedAt = t.CreatedAt
 	if t.Status == TaskStatusSuccess {
 		if t.FinishTime != 0 {

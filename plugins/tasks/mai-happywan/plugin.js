@@ -9,8 +9,8 @@ const MEDIA = [
   ["last_frame", "image_url", 1, ["end_frame", "last_frame", "last_image", "last_frame_url"]],
 ];
 export const meta = {
-  apiVersion: 1, key: "mai-happywan", name: "MAI HappyWan", version: "1.1.0",
-  allowedHosts: ["happywan-reference-meter:8040"],
+  apiVersion: 1, key: "mai-happywan", name: "MAI HappyWan", version: "1.1.1",
+  allowedHosts: ["happywan-reference-meter-v2:8040"],
   author: { name: "OOpii" }, auth: "api_key", baseUrl: "https://api.mai-token.com",
   models: [MODEL], protocols: ["openai_video"], fetchMode: "per_task",
   usageSchema: {
@@ -97,25 +97,40 @@ function completedUsage(body) {
   return { seconds };
 }
 function referenceSeconds(ctx, urls) {
-  if (urls.some(url => url.length > 8192)) throw Error("Reference video URL is too long");
+  if (urls.some(url => url.length > 8192)) throw Error("Invalid parameter: 参考视频链接过长，请重新上传。未提交生成，未扣费。");
   const payload = utils.base64(JSON.stringify(urls));
   const parts = payload.match(/.{1,4096}/g);
-  if (parts.length > 28) throw Error("Reference video URLs are too long");
+  if (parts.length > 28) throw Error("Invalid parameter: 参考视频链接总长度过长，请减少素材。未提交生成，未扣费。");
   const timestamp = String(Math.floor(Date.now() / 1000));
   const key = utils.hmacSHA256("mai-happywan/media-duration/v1", ctx.apiKey);
+  const trace = utils.uuid();
   const headers = {
+    "X-Meter-Trace": trace,
     "X-Meter-Time": timestamp, "X-Meter-Parts": String(parts.length),
     "X-Meter-Signature": utils.hmacSHA256(timestamp + "." + payload, key),
   };
   parts.forEach((part, index) => { headers["X-Meter-Media-" + index] = part; });
-  const response = utils.fetch({ url: "http://happywan-reference-meter:8040/v1/durations", method: "GET", headers });
-  const ms = response.body?.milliseconds;
-  if (response.status !== 200 || !Number.isSafeInteger(ms) || ms <= 0) {
-    throw Error("Could not measure reference videos. Check the video URLs and retry.");
+  const submission = ctx.requestHeaders?.["Idempotency-Key"];
+  if (/^[a-f0-9-]{36}$/i.test(submission || "")) headers["X-Meter-Submission"] = submission;
+  // The host maps invalid parameters to a final 400, preserving the original receipt.
+  function reject(reason) {
+    throw Error("Invalid parameter: " + reason + "。未提交生成，未扣费。检测编号 " + trace);
+  }
+  let response;
+  try {
+    response = utils.fetch({ url: "http://happywan-reference-meter-v2:8040/v1/durations", method: "GET", headers });
+  } catch (_) {
+    reject("暂时无法检测参考视频时长，请稍后重试");
+  }
+  const ms = response?.body?.milliseconds;
+  if (response?.status !== 200 || !Number.isSafeInteger(ms) || ms <= 0) {
+    if (response?.body?.error === "deadline") reject("读取参考视频耗时过长，请重新上传或转为快速启动 MP4 后重试");
+    if (response?.status !== 422) reject("暂时无法检测参考视频时长，请稍后重试");
+    reject("无法读取参考视频时长，请检查链接或重新上传 MP4、MOV 视频");
   }
   // MAI rounds the sum once, not each individual clip.
   const seconds = Math.round(ms / 1000);
-  if (seconds < 1 || seconds > urls.length * 45) throw Error("Invalid reference video duration");
+  if (seconds < 1 || seconds > urls.length * 45) reject("请检查参考视频时长，每段应为 2–45 秒");
   return seconds;
 }
 export function buildSubmitRequest(ctx) {

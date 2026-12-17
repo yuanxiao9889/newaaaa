@@ -94,6 +94,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	var (
 		newAPIError *types.NewAPIError
 		ws          *websocket.Conn
+		textPolicy  *model.RequestPolicySnapshot
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
@@ -123,7 +124,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-				writeRelayStreamError(c, relayFormat, newAPIError)
+				writeRelayStreamError(c, relayFormat, newAPIError, textPolicy != nil)
 				return
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {
@@ -169,6 +170,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if recovered != nil {
 			resultErr = types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
 		}
+		if textPolicy != nil {
+			recordTextStreamResult(c, relayInfo, resultErr)
+		}
 		if relayFormat != types.RelayFormatOpenAIRealtime {
 			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
 		}
@@ -177,10 +181,18 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
-	generalSettings := operation_setting.GetGeneralSetting()
-	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
-		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
-		defer stopKeepAlive()
+	// Keep a single immutable policy for heartbeat and retry even if the
+	// operator saves changes while this request is being prepared.
+	if policy := model.CurrentRequestPolicy(); configureTextStream(c, relayInfo, policy.TextStream) {
+		textPolicy = policy
+	}
+	var stopPreparationPing func()
+	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && !relayInfo.DisablePing && operation_setting.GetGeneralSetting().PingIntervalEnabled {
+		// Preserve the operator's existing Claude preparation keepalive. Join
+		// it before beginning the request-local upstream heartbeat schedule.
+		general := operation_setting.GetGeneralSetting()
+		stopPreparationPing = helper.StartStreamKeepAlive(c, time.Duration(general.PingIntervalSeconds)*time.Second)
+		defer stopPreparationPing()
 	}
 
 	if newAPIError = relay.EstimateRequestBilling(c, relayInfo); newAPIError != nil {
@@ -246,10 +258,23 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.LastError = nil
 
 	service.InitializeMediaRetry(c, relayInfo)
-	budget := service.MediaRetryBudget(service.MediaRetry(c), time.Now())
-	cycle := &service.ChannelRetryCycle{Enabled: service.MediaRetry(c) != nil || model.CurrentRequestPolicy().RetryCycleEnabled, Budget: budget}
+	if textPolicy != nil && stopPreparationPing != nil {
+		stopPreparationPing()
+		if c.Writer.Written() {
+			relayInfo.TextStreamLastPing = time.Now()
+		}
+	}
+	cycle := relayRetryCycle(c, textPolicy, time.Now())
+	budget := cycle.Budget
 	retryParam.Cycle = cycle
-	for firstAttempt := true; firstAttempt || budget.Remaining(common.RetryTimes-retryParam.GetRetry()+1, len(c.GetStringSlice("use_channel")), time.Now()) > 0; retryParam.IncreaseRetry() {
+	remainingRetries := func(next int) int {
+		limit := budget.MaxRetries
+		if textPolicy == nil {
+			limit = common.RetryTimes
+		}
+		return budget.Remaining(limit-retryParam.GetRetry()+next, len(c.GetStringSlice("use_channel")), time.Now())
+	}
+	for firstAttempt := true; firstAttempt || remainingRetries(1) > 0; retryParam.IncreaseRetry() {
 		firstAttempt = false
 		cycle.History = c.GetStringSlice("use_channel")
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
@@ -262,7 +287,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
-			logger.LogError(c, channelErr.Error())
+			if channelErr != relayInfo.LastError {
+				logger.LogError(c, channelErr.Error())
+			}
 			newAPIError = channelErr
 			break
 		}
@@ -307,7 +334,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
-		decision := service.DecideRelayRetry(c, newAPIError, budget.Remaining(common.RetryTimes-retryParam.GetRetry(), len(c.GetStringSlice("use_channel")), time.Now()))
+		decision := service.DecideRelayRetry(c, newAPIError, remainingRetries(0))
+		if textPolicy != nil && decision.Action == "retry" && !service.CanRetryTextStream(c, relayInfo, newAPIError) {
+			decision = service.PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
@@ -323,9 +353,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 }
 
-func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
+func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError, textStream bool) {
 	// 心跳提交响应头后，最终错误继续通过同一个流返回。
 	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	beforeFirstEvent := status == nil
 	if status == nil {
 		status = relaycommon.NewStreamStatus()
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
@@ -335,6 +366,19 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 	if format == types.RelayFormatClaude {
 		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
 		return
+	}
+	if textStream && beforeFirstEvent && format == types.RelayFormatOpenAIResponses {
+		// A comment committed the headers. Responses clients expect a typed
+		// error event, not a Chat Completions [DONE] terminator.
+		public := apiError.ToOpenAIError(upstreamURLs...)
+		event := dto.ResponsesStreamResponse{
+			Type: "error", Message: public.Message, Code: string(apiError.GetErrorCode()),
+			Param: public.Param, SequenceNumber: common.GetPointer(0),
+		}
+		if payload, err := common.Marshal(event); err == nil {
+			_ = helper.ResponseChunkData(c, event, string(payload))
+			return
+		}
 	}
 	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
 	helper.Done(c)
@@ -399,6 +443,10 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {
+		if retryParam.Cycle != nil && retryParam.Cycle.SingleRound && info.LastError != nil {
+			// Exhausting distinct channels must not hide the provider's last failure.
+			return nil, info.LastError
+		}
 		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryNoAvailableChannel, map[string]any{"Group": selectGroup, "Model": info.OriginModelName})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 
@@ -505,19 +553,24 @@ func RelayMidjourney(c *gin.Context) {
 }
 
 func relayMidjourneyWithRetry(c *gin.Context, info *relaycommon.RelayInfo) *taskdto.MidjourneyResponse {
-	budget := service.NewRetryBudget(time.Now())
 	constraints := service.GetChannelConstraints(c)
+	var submission relay.MidjourneySubmission
+	defer submission.Refund(c)
 	for {
-		mjErr := relay.RelayMidjourneySubmit(c, info)
-		if mjErr == nil || !mjErr.UpstreamQuotaExhausted {
+		mjErr := submission.Submit(c, info)
+		if mjErr == nil || !(mjErr.UpstreamQuotaExhausted || mjErr.RetryableRejection) {
 			return mjErr
 		}
 
 		channelID := c.GetInt("channel_id")
-		service.RecordAutoSwitchRequestResult(c, false, types.NewOpenAIError(errors.New("quota_not_enough"), types.ErrorCode("quota_not_enough"), http.StatusServiceUnavailable))
-		event := service.PolicyEvent{ChannelID: channelID, ErrorCode: "quota_not_enough", ErrorSource: "upstream", Health: "unchanged",
+		errorCode := "midjourney_rejected"
+		if mjErr.UpstreamQuotaExhausted {
+			errorCode = "quota_not_enough"
+		}
+		service.RecordAutoSwitchRequestResult(c, false, types.NewOpenAIError(errors.New(errorCode), types.ErrorCode(errorCode), http.StatusServiceUnavailable))
+		event := service.PolicyEvent{ChannelID: channelID, ErrorCode: errorCode, ErrorSource: "upstream", Health: "unchanged",
 			Decision: service.PolicyDecision{Action: "retry", Reason: "upstream_failure", Source: "upstream"}}
-		if common.AutomaticDisableChannelEnabled {
+		if mjErr.UpstreamQuotaExhausted && common.AutomaticDisableChannelEnabled {
 			channel, err := model.GetChannelById(channelID, true)
 			if err != nil {
 				logger.LogError(c, fmt.Sprintf("load exhausted Midjourney channel #%d: %s", channelID, err))
@@ -535,14 +588,7 @@ func relayMidjourneyWithRetry(c *gin.Context, info *relaycommon.RelayInfo) *task
 		// existing task require that task's original upstream account.
 		var request taskdto.MidjourneyRequest
 		bodyErr := common.UnmarshalBodyReusable(c, &request)
-		independent := false
-		switch info.RelayMode {
-		case relayconstant.RelayModeMidjourneyImagine, relayconstant.RelayModeMidjourneyDescribe,
-			relayconstant.RelayModeMidjourneyBlend, relayconstant.RelayModeMidjourneyShorten,
-			relayconstant.RelayModeMidjourneyEdits, relayconstant.RelayModeMidjourneyUpload,
-			relayconstant.RelayModeMidjourneyVideo:
-			independent = bodyErr == nil && request.TaskId == "" && request.CustomId == ""
-		}
+		independent := bodyErr == nil && service.IndependentMidjourneyRequest(info.RelayMode, &request)
 		_, pinned, _ := constraints.ResolvedPin()
 		switch {
 		case !independent || pinned:
@@ -551,7 +597,9 @@ func relayMidjourneyWithRetry(c *gin.Context, info *relaycommon.RelayInfo) *task
 			event.Decision = service.PolicyDecision{Action: "stop", Reason: "strict_session", Source: "session_rule"}
 		case c.Request.Context().Err() != nil:
 			event.Decision = service.PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
-		case budget.Remaining(common.RetryTimes-info.RetryIndex, info.RetryIndex+1, time.Now()) <= 0:
+		case service.MediaRetry(c) != nil:
+			event.Decision = service.DecideMediaRetry(c, channelID, errorCode, mjErr.Description)
+		case submission.Cycle.Budget.Remaining(common.RetryTimes-info.RetryIndex, info.RetryIndex+1, time.Now()) <= 0:
 			event.Decision = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
 		}
 		service.RequestPolicy(c).AddEvent(event)
@@ -559,18 +607,17 @@ func relayMidjourneyWithRetry(c *gin.Context, info *relaycommon.RelayInfo) *task
 			return mjErr
 		}
 
-		// Keep exclusions even when automatic disabling is turned off, and
-		// select from the best remaining priority without revisiting a failure.
-		constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterChannelIdentity, ExcludedChannelIDs: []int{channelID}})
+		submission.Cycle.History = c.GetStringSlice("use_channel")
 		channel, group, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
 			Ctx: c, TokenGroup: info.TokenGroup, ModelName: info.OriginModelName, RequestPath: c.Request.URL.Path,
+			Cycle: &submission.Cycle,
 		})
 		if err != nil || channel == nil {
 			service.RequestPolicy(c).AddEvent(service.PolicyEvent{ChannelID: channelID,
 				Decision: service.PolicyDecision{Action: "stop", Reason: "no_available_channel", Source: "routing"}})
 			return mjErr
 		}
-		if c.Request.Context().Err() != nil || budget.Remaining(common.RetryTimes-info.RetryIndex, info.RetryIndex+1, time.Now()) <= 0 {
+		if c.Request.Context().Err() != nil || submission.Cycle.Budget.Remaining(common.RetryTimes-info.RetryIndex, info.RetryIndex+1, time.Now()) <= 0 {
 			service.ReleaseAutoSwitchAttempt(c)
 			return mjErr
 		}
@@ -585,7 +632,7 @@ func relayMidjourneyWithRetry(c *gin.Context, info *relaycommon.RelayInfo) *task
 
 func respondMidjourneyError(c *gin.Context, mjErr *taskdto.MidjourneyResponse) int {
 	statusCode := http.StatusBadRequest
-	if mjErr.UpstreamQuotaExhausted {
+	if mjErr.UpstreamQuotaExhausted || mjErr.RetryableRejection {
 		statusCode = http.StatusServiceUnavailable
 	}
 	if mjErr.Code == 30 {

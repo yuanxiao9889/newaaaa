@@ -58,7 +58,7 @@ func CreateTransferDownloadTicket(c *gin.Context) {
 		c.JSON(503, gin.H{"error": gin.H{"code": "transfer_download_unavailable"}})
 		return
 	}
-	if !policy.Policy.Enabled {
+	if !policy.Policy.Enabled || (!request.Qiniu && service.CurrentBridgeTraffic().Level >= 3) {
 		c.JSON(409, gin.H{"error": gin.H{"code": "transfer_bridge_paused"}})
 		return
 	}

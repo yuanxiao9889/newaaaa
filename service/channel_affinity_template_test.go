@@ -465,3 +465,66 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestCanvasPromptCacheSoftRouting(t *testing.T) {
+	cfg := operation_setting.GetChannelAffinitySetting()
+	original := *cfg
+	t.Cleanup(func() { *cfg = original })
+	cfg.Enabled = true
+	cfg.SwitchOnSuccess = true
+	cfg.SessionMode = "prefer"
+	key := fmt.Sprintf("oopii-v1-script-%040x", time.Now().UnixNano())
+	for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
+		makeRequest := func(token int) *gin.Context {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf("{\"prompt_cache_key\":%q}", key)))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			ctx.Set("id", 123)
+			ctx.Set("token_id", token)
+			return ctx
+		}
+		first := makeRequest(21)
+		_, hit := GetPreferredChannelByAffinity(first, "gpt-6.3-astra", "default")
+		require.False(t, hit)
+		require.Equal(t, "prefer", RequestPolicy(first).SessionMode)
+		require.Len(t, first.GetHeader("Session-Id"), 36)
+		// The ordinary override processor must forward just the derived header,
+		// including on the cold request, while preserving the signed cache key.
+		merged, applied := ApplyChannelAffinityOverrideTemplate(first, nil)
+		require.True(t, applied)
+		info := &relaycommon.RelayInfo{
+			RequestHeaders: map[string]string{"Session-Id": first.GetHeader("Session-Id"), "Originator": "untrusted"},
+			ChannelMeta:    &relaycommon.ChannelMeta{ParamOverride: merged},
+		}
+		payload, err := relaycommon.ApplyParamOverrideWithRelayInfo([]byte(fmt.Sprintf("{\"prompt_cache_key\":%q}", key)), info)
+		require.NoError(t, err)
+		require.Contains(t, string(payload), key)
+		require.Equal(t, first.GetHeader("Session-Id"), info.RuntimeHeadersOverride["session-id"])
+		require.NotContains(t, info.RuntimeHeadersOverride, "originator")
+		defer ClearCurrentChannelAffinityCache(first)
+		RecordChannelAffinity(first, 260)
+		second := makeRequest(21)
+		id, hit := GetPreferredChannelByAffinity(second, "gpt-6.3-astra", "default")
+		require.True(t, hit)
+		require.Equal(t, 260, id)
+		require.Equal(t, first.GetHeader("Session-Id"), second.GetHeader("Session-Id"))
+		MarkChannelAffinityUsed(second, "default", id)
+		require.False(t, ShouldSkipRetryAfterChannelAffinityFailure(second))
+		second.Set("channel_id", 368)
+		RecordChannelAffinity(second, 260)
+		id, hit = GetPreferredChannelByAffinity(makeRequest(21), "gpt-6.3-astra", "default")
+		require.True(t, hit)
+		require.Equal(t, 368, id)
+		_, hit = GetPreferredChannelByAffinity(makeRequest(22), "gpt-6.3-astra", "default")
+		require.False(t, hit)
+		_, hit = GetPreferredChannelByAffinity(makeRequest(21), "gpt-6-astra", "default")
+		require.False(t, hit)
+		cfg.SessionMode = "off"
+		off := makeRequest(21)
+		_, hit = GetPreferredChannelByAffinity(off, "gpt-6.3-astra", "default")
+		require.False(t, hit)
+		require.False(t, ShouldSkipRetryAfterChannelAffinityFailure(off))
+		require.Empty(t, off.GetHeader("Session-Id"))
+		cfg.SessionMode = "prefer"
+	}
+}

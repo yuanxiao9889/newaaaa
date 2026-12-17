@@ -598,7 +598,8 @@ func tokenAuth(allowTransferRecovery bool) func(c *gin.Context) {
 				// its generation consumed the last token quota. Controllers still
 				// enforce ownership; all credential restrictions below still apply.
 				err = nil
-			case "GET /v1/transfer/capabilities", "GET /v1/transfer/requests/:key",
+			case "GET /v1/transfer/agent/:key", "POST /v1/transfer/agent/:key/ack", "POST /v1/transfer/agent/:key/cancel",
+				"GET /v1/transfer/capabilities", "GET /v1/transfer/requests/:key",
 				"POST /v1/transfer/download-tickets", "POST /v1/transfer/download-observations":
 				if allowTransferRecovery {
 					err = nil

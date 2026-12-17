@@ -569,11 +569,18 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 
 	// Gemini/Vertex 支持实时查询：用户 fetch 时直接从上游拉取最新状态
 	// Refresh the stored state, but do not return the upstream response body.
-	tryRealtimeFetch(c.Request.Context(), originTask, true)
+	if originTask.AwaitingPollReview() {
+		c.Set("video_poll_review", true)
+	} else {
+		tryRealtimeFetch(c.Request.Context(), originTask, true)
+	}
 
 	// The public status response is host-owned; provider extensions and raw
 	// errors belong to administrator diagnostics.
 	if isOpenAIVideoAPI {
+		if originTask.Status == model.TaskStatusSuccess {
+			c.Set("video_completed_at", max(originTask.FinishTime, originTask.CreatedAt, originTask.UpdatedAt, originTask.SubmitTime))
+		}
 		video := originTask.ToOpenAIVideo()
 		video.Model = UserTaskModel2ListDto(originTask).ModelName
 		if originTask.Status == model.TaskStatusFailure {

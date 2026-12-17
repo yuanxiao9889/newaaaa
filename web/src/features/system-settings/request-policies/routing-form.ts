@@ -3,7 +3,17 @@ import { z } from 'zod'
 
 import { parseHttpStatusCodeRules } from '@/lib/http-status-code-rules'
 
+import { defaultRequestPolicySettings as defaults } from './defaults'
+
 export function createRoutingPolicySchema(t: TFunction) {
+  const integerInRange = (min: number, max: number): z.ZodNumber => {
+    const message = t('Enter a whole number from {{min}} to {{max}}', {
+      min,
+      max,
+    })
+    return z.number(message).int(message).min(min, message).max(max, message)
+  }
+  const seconds = integerInRange(1, 3600)
   return z.object({
     ImageInputRetentionMinutes: z
       .number()
@@ -13,6 +23,11 @@ export function createRoutingPolicySchema(t: TFunction) {
     RetryTimeBudgetSeconds: z.number().int().min(1).max(3600),
     RetryTimeBudgetMaxRetries: z.number().int().min(0).max(99),
     RetryTimes: z.number().int().min(0).max(99),
+    TextStreamPingEnabled: z.boolean(),
+    TextStreamPingSeconds: seconds,
+    TextStreamIdleSeconds: seconds,
+    TextStreamRetrySeconds: seconds,
+    TextStreamMaxRetries: integerInRange(0, 99),
     AutomaticRetryStatusCodes: z
       .string()
       .refine(
@@ -62,6 +77,22 @@ export function routingPolicyFormValues(
     RetryTimeBudgetSeconds: Number(options.RetryTimeBudgetSeconds ?? 60),
     RetryTimeBudgetMaxRetries: Number(options.RetryTimeBudgetMaxRetries ?? 15),
     RetryTimes: Number(options.RetryTimes),
+    TextStreamPingEnabled:
+      options.TextStreamPingEnabled === undefined
+        ? defaults.TextStreamPingEnabled
+        : options.TextStreamPingEnabled === 'true',
+    TextStreamPingSeconds: Number(
+      options.TextStreamPingSeconds ?? defaults.TextStreamPingSeconds
+    ),
+    TextStreamIdleSeconds: Number(
+      options.TextStreamIdleSeconds ?? defaults.TextStreamIdleSeconds
+    ),
+    TextStreamRetrySeconds: Number(
+      options.TextStreamRetrySeconds ?? defaults.TextStreamRetrySeconds
+    ),
+    TextStreamMaxRetries: Number(
+      options.TextStreamMaxRetries ?? defaults.TextStreamMaxRetries
+    ),
     AutomaticRetryStatusCodes: options.AutomaticRetryStatusCodes,
     channel_affinity_setting: {
       enabled: options['channel_affinity_setting.enabled'] === 'true',
@@ -90,6 +121,11 @@ export function routingPolicyOptions(
     RetryTimeBudgetSeconds: String(values.RetryTimeBudgetSeconds),
     RetryTimeBudgetMaxRetries: String(values.RetryTimeBudgetMaxRetries),
     RetryTimes: String(values.RetryTimes),
+    TextStreamPingEnabled: String(values.TextStreamPingEnabled),
+    TextStreamPingSeconds: String(values.TextStreamPingSeconds),
+    TextStreamIdleSeconds: String(values.TextStreamIdleSeconds),
+    TextStreamRetrySeconds: String(values.TextStreamRetrySeconds),
+    TextStreamMaxRetries: String(values.TextStreamMaxRetries),
     AutomaticRetryStatusCodes: values.AutomaticRetryStatusCodes,
     ...Object.fromEntries(
       Object.entries(values.channel_affinity_setting).map(([key, value]) => [

@@ -49,10 +49,11 @@ func (b RetryBudget) Remaining(countRemaining, attemptsMade int, now time.Time) 
 // ChannelRetryCycle excludes only this round's attempts. Static constraints
 // (including explicit exclusions), enabled status and health gates still apply.
 type ChannelRetryCycle struct {
-	Enabled bool
-	History []string
-	Start   int
-	Budget  RetryBudget
+	Enabled     bool
+	SingleRound bool // Stop when all eligible channels have already been attempted.
+	History     []string
+	Start       int
+	Budget      RetryBudget
 }
 
 func (cycle *ChannelRetryCycle) Select(param *RetryParam) (*model.Channel, string, error) {
@@ -95,7 +96,7 @@ func (cycle *ChannelRetryCycle) Select(param *RetryParam) (*model.Channel, strin
 		channel, group, err = cacheGetRandomSatisfiedChannel(&selection)
 		c.Set("media_retry_allow_cooling", false)
 	}
-	if err != nil || channel != nil || len(identity.ExcludedChannelIDs) == 0 {
+	if err != nil || channel != nil || len(identity.ExcludedChannelIDs) == 0 || cycle.SingleRound {
 		return channel, group, err
 	}
 	// Avoid a tight retry loop when all upstreams reject immediately. The

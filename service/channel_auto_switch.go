@@ -53,6 +53,33 @@ func autoSwitchProtocol(c *gin.Context) string {
 // slots. When an opted-in slot wins, its compatible pool supplies a healthy
 // member; the pool therefore retains its manual place while using a backup.
 func selectAutoSwitchChannel(c *gin.Context, group, modelName string, retry int, filters []dto.ChannelFilter) (*model.Channel, error) {
+	order, routeErr := midjourneyOrder(c, modelName)
+	if routeErr != nil {
+		return nil, routeErr
+	}
+	if order != nil || (c.GetBool("mj_hd") && !c.GetBool("mj_v9")) {
+		channels, err := model.GetSatisfiedChannels(group, modelName, filters)
+		if err != nil {
+			return nil, err
+		}
+		if order != nil {
+			return firstMidjourneyChannel(order, channels), nil
+		}
+		// Prefer the HD-capable provider within the authorized group. Do not
+		// pin the request: an explicit rejection still permits failover.
+		var preferred *model.Channel
+		for _, ch := range channels {
+			name := strings.ToLower(strings.TrimSpace(ch.Name))
+			if (ch.Type == constant.ChannelTypeMidjourneyPlus || ch.Type == constant.ChannelTypeMidjourney) &&
+				(strings.HasPrefix(name, "yunwu") || strings.HasPrefix(name, "云雾")) &&
+				(preferred == nil || ch.GetPriority() > preferred.GetPriority()) {
+				preferred = ch
+			}
+		}
+		if preferred != nil {
+			return preferred, nil
+		}
+	}
 	// Media failures belong to the current task. New submissions always start
 	// at the administrator's highest eligible priority, including ordinary
 	// channels between two automatic channels. Old global observations must

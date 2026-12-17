@@ -1,9 +1,11 @@
 package router
 
 import (
+	"container/list"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -95,6 +97,10 @@ func TestGetOpenAIVideoRouteRendersJimengTask(t *testing.T) {
 	})
 	require.NoError(t, database.Create(task).Error)
 
+	// Do not leave admission history behind when repeating the suite.
+	key := videoPollKey{user: 91, token: 1, task: task.TaskID}
+	videoPolls.record(key, time.Now(), false)
+	t.Cleanup(func() { videoPolls.record(key, time.Now(), false) })
 	engine := gin.New()
 	SetVideoRouter(engine)
 	SetTaskPluginProtocolRouter(engine)
@@ -122,6 +128,24 @@ func TestGetOpenAIVideoRouteRendersJimengTask(t *testing.T) {
 	assert.Equal(t, int64(1710000060), response.CompletedAt)
 	assert.NotContains(t, recorder.Body.String(), "cdn.example")
 	assert.NotContains(t, recorder.Body.String(), "jimeng-private-1")
+
+	for i := 1; i <= 20; i++ {
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, request.Clone(request.Context()))
+		if i < 20 {
+			require.Equal(t, http.StatusOK, w.Code)
+		} else {
+			require.Equal(t, http.StatusTooManyRequests, w.Code)
+		}
+	}
+	upgraded := request.Clone(request.Context())
+	upgraded.Header.Set("User-Agent", "OOpii/fixture")
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, upgraded)
+	require.Equal(t, http.StatusOK, w.Code)
+	upgradedKey := key
+	upgradedKey.versioned = true
+	videoPolls.record(upgradedKey, time.Now(), false)
 
 	for _, testCase := range []struct {
 		name          string
@@ -225,4 +249,77 @@ func TestGetOpenAIVideoRouteHandsNativeXAITaskToPluginQuery(t *testing.T) {
 			assert.NotContains(t, recorder.Body.String(), "xai-private-1")
 		})
 	}
+}
+
+func TestLegacyVideoPollCooldown(t *testing.T) {
+	now := time.Unix(2000000000, 0)
+	gate := videoPollGate{now: func() time.Time { return now }, entries: make(map[videoPollKey]*list.Element)}
+	completed := now.Add(-25 * time.Hour).Unix()
+	hits := 0
+	r := gin.New()
+	user, token := 1, 2
+	r.GET("/v1/videos/:task_id", func(c *gin.Context) { c.Set("id", user); c.Set("token_id", token) }, gate.guard, func(c *gin.Context) {
+		hits++
+		c.Set("video_completed_at", completed)
+		c.Set("video_poll_review", c.Param("task_id") == "review")
+		c.Status(http.StatusOK)
+	})
+	read := func(task string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/videos/"+task, nil))
+		return w
+	}
+	for i := 0; i < 20; i++ {
+		now = now.Add(7 * time.Second)
+		require.Equal(t, 200, read("old").Code)
+	}
+	now = now.Add(7 * time.Second)
+	limited := read("old")
+	require.Equal(t, 429, limited.Code)
+	require.Equal(t, "53", limited.Header().Get("Retry-After"))
+	require.Contains(t, limited.Body.String(), "video_poll_cooldown")
+	require.Equal(t, 20, hits)
+	token++
+	require.Equal(t, 200, read("old").Code)
+	token--
+	user++
+	require.Equal(t, 200, read("old").Code)
+	user--
+	require.Equal(t, 200, read("other").Code)
+	now = now.Add(53 * time.Second)
+	require.Equal(t, 200, read("old").Code)
+	require.Equal(t, 429, read("old").Code)
+	now = now.Add(2 * time.Minute)
+	require.Equal(t, 200, read("old").Code)
+	require.Equal(t, 200, read("old").Code)
+	completed = 0
+	for range 20 {
+		require.Equal(t, 200, read("review").Code)
+	}
+	require.Equal(t, 429, read("review").Code)
+	for _, completed = range []int64{0, now.Unix()} {
+		for i := 0; i < 40; i++ {
+			require.Equal(t, 200, read("active").Code)
+		}
+	}
+}
+
+func TestLegacyVideoPollHour(t *testing.T) {
+	now := time.Unix(2000000000, 0)
+	gate := videoPollGate{entries: make(map[videoPollKey]*list.Element)}
+	key := videoPollKey{user: 1, token: 2, task: "historic"}
+	reads, allowed := 0, 0
+	for elapsed := 0; elapsed < 3600; elapsed += 6 + reads%2 {
+		at := now.Add(time.Duration(elapsed) * time.Second)
+		reads++
+		if gate.retryAfter(key, at) > 0 {
+			continue
+		}
+		allowed++
+		gate.record(key, at, true)
+	}
+	t.Logf("%d attempts, %d passed, %d throttled", reads, allowed, reads-allowed)
+	require.GreaterOrEqual(t, allowed, 20)
+	require.LessOrEqual(t, allowed, 80)
+	require.Len(t, gate.entries, 1)
 }

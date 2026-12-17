@@ -22,6 +22,7 @@ import (
 // settings API. It is rebuilt from the option map on every option write, so
 // the runtime globals updated by the same write never disagree with it.
 type RequestPolicySnapshot struct {
+	TextStream                 TextStreamPolicy
 	Affinity                   operation_setting.ChannelAffinitySetting
 	RetryTimes                 int
 	RetryCycleEnabled          bool
@@ -36,6 +37,14 @@ type RequestPolicySnapshot struct {
 	TextKeywords               []string
 	AutoDisable                bool
 	Options                    map[string]string
+}
+
+type TextStreamPolicy struct {
+	PingEnabled  bool
+	PingSeconds  int
+	IdleSeconds  int
+	RetrySeconds int
+	MaxRetries   int
 }
 
 var requestPolicySnapshot atomic.Pointer[RequestPolicySnapshot]
@@ -61,6 +70,16 @@ func requestPolicyDefaultOptions() map[string]string {
 	defaults["RetryTimeBudgetEnabled"] = "false"
 	defaults["RetryTimeBudgetSeconds"] = "60"
 	defaults["RetryTimeBudgetMaxRetries"] = "15"
+	// Preserve the environment fallback until explicit console settings exist.
+	first := common.GetEnvOrDefault("TEXT_STREAM_PING_SECONDS", 5)
+	defaults["TextStreamPingEnabled"] = strconv.FormatBool(first > 0 && first <= 3600)
+	if first <= 0 || first > 3600 {
+		first = 5
+	}
+	defaults["TextStreamPingSeconds"] = strconv.Itoa(first)
+	defaults["TextStreamIdleSeconds"] = "15"
+	defaults["TextStreamRetrySeconds"] = "12"
+	defaults["TextStreamMaxRetries"] = "2"
 	defaults["ImageInputRetentionMinutes"] = "20"
 	defaults["AutomaticRetryStatusCodes"] = operation_setting.AutomaticRetryStatusCodesToString()
 	defaults["AutomaticDisableStatusCodes"] = operation_setting.AutomaticDisableStatusCodesToString()
@@ -82,6 +101,8 @@ func IsRequestPolicyOption(key string) bool {
 		return true
 	}
 	switch key {
+	case "TextStreamPingEnabled", "TextStreamPingSeconds", "TextStreamIdleSeconds", "TextStreamRetrySeconds", "TextStreamMaxRetries":
+		return true
 	case "CheckSensitiveEnabled", "CheckSensitiveOnPromptEnabled", "SensitiveWords", "AutomaticEnableChannelEnabled", "ChannelDisableThreshold", "monitor_setting.auto_test_channel_enabled", "monitor_setting.auto_test_channel_minutes", "monitor_setting.channel_test_concurrency", "monitor_setting.channel_test_mode", "RetryTimes", "AutomaticRetryStatusCodes", "AutomaticDisableChannelEnabled", "AutomaticDisableStatusCodes", "AutomaticDisableKeywords":
 		return true
 	}
@@ -111,6 +132,27 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 	}
 	maps.Copy(raw, options)
 	snapshot := &RequestPolicySnapshot{Options: raw}
+	text := &snapshot.TextStream
+	if raw["TextStreamPingEnabled"] != "true" && raw["TextStreamPingEnabled"] != "false" {
+		return nil, common.NewMessage("Invalid text stream settings")
+	}
+	text.PingEnabled = raw["TextStreamPingEnabled"] == "true"
+	for _, field := range []struct {
+		key              string
+		value            *int
+		minimum, maximum int
+	}{
+		{"TextStreamPingSeconds", &text.PingSeconds, 1, 3600},
+		{"TextStreamIdleSeconds", &text.IdleSeconds, 1, 3600},
+		{"TextStreamRetrySeconds", &text.RetrySeconds, 1, 3600},
+		{"TextStreamMaxRetries", &text.MaxRetries, 0, 99},
+	} {
+		value, err := strconv.Atoi(raw[field.key])
+		if err != nil || value < field.minimum || value > field.maximum {
+			return nil, common.NewMessage("Invalid text stream settings")
+		}
+		*field.value = value
+	}
 	affinityFields := map[string]string{}
 	for key, value := range raw {
 		if field, ok := strings.CutPrefix(key, "channel_affinity_setting."); ok {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
@@ -87,6 +88,39 @@ func (writer *streamKeepAliveWriter) ping() error {
 // StartStreamKeepAlive 按 interval 发送心跳，覆盖请求准备和重试；业务写入开始后交给流处理器。
 // 内层请求复用外层的保活，内层清理不会提前结束它。
 func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
+	return startStreamKeepAlive(c, interval, interval, nil)
+}
+
+// StartUpstreamKeepAlive runs only while waiting for upstream headers. A
+// Responses comment would commit a 200 before the turn headers or rejection
+// status arrive. Its scanner resumes the same clock after copying them.
+func StartUpstreamKeepAlive(c *gin.Context, info *relaycommon.RelayInfo) func() {
+	first := StreamPingInterval(info)
+	if first <= 0 {
+		return func() {}
+	}
+	if info.TextStreamPingInterval <= 0 {
+		return StartStreamKeepAlive(c, first)
+	}
+	if info.TextStreamStartedAt.IsZero() {
+		info.TextStreamStartedAt = time.Now()
+	}
+	if info.RelayFormat == types.RelayFormatOpenAIResponses || c.Request.URL.Path == "/v1/responses" {
+		return func() {}
+	}
+	idle := info.TextStreamIdleInterval
+	if idle <= 0 {
+		idle = first
+	}
+	// A retry must not restart the clock or send a second early ping.
+	next := info.TextStreamStartedAt.Add(first)
+	if !info.TextStreamLastPing.IsZero() {
+		next = info.TextStreamLastPing.Add(idle)
+	}
+	return startStreamKeepAlive(c, max(time.Nanosecond, time.Until(next)), idle, &info.TextStreamLastPing)
+}
+
+func startStreamKeepAlive(c *gin.Context, first, interval time.Duration, lastPing *time.Time) func() {
 	if previous, ok := c.Writer.(*streamKeepAliveWriter); ok {
 		select {
 		case <-previous.done:
@@ -101,6 +135,9 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
 	if interval <= 0 {
 		interval = DefaultPingInterval
 	}
+	if first <= 0 {
+		first = interval
+	}
 	SetEventStreamHeaders(c)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Minute)
 	pingContext := c.Copy()
@@ -108,11 +145,11 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
 	pingContext.Writer = c.Writer
 	writer := &streamKeepAliveWriter{ResponseWriter: c.Writer, cancel: cancel, done: make(chan struct{}), pingContext: pingContext}
 	c.Writer = writer
-	go writer.keepAlive(ctx, interval)
+	go writer.keepAlive(ctx, first, interval, lastPing)
 	return writer.stop
 }
 
-func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval time.Duration) {
+func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, first, interval time.Duration, lastPing *time.Time) {
 	defer close(writer.done)
 	defer writer.cancel()
 	defer func() {
@@ -120,16 +157,20 @@ func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval tim
 			logger.LogDebug(writer.pingContext, "SSE ping goroutine panic recovered: %v", recovered)
 		}
 	}()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(first)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			if ctx.Err() != nil || writer.ping() != nil {
 				return
 			}
+			if lastPing != nil {
+				*lastPing = time.Now()
+			}
+			timer.Reset(interval)
 		}
 	}
 }

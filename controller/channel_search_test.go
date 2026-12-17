@@ -203,6 +203,7 @@ func TestBatchSetChannelAutoSwitch(t *testing.T) {
 		{Id: 1, Type: 1, Status: common.ChannelStatusManuallyDisabled, OtherSettings: `{"future":{"large":9007199254740993},"auto_switch_max_attempts":7}`},
 		{Id: 2, Type: 1, OtherSettings: `{"auto_switch_enabled":true,"auto_switch_retry_window_minutes":4,"auto_switch_max_attempts":2}`},
 		{Id: 3, Type: 2},
+		{Id: 4, Type: 5},
 	} {
 		require.NoError(t, db.Create(&ch).Error)
 	}
@@ -241,7 +242,7 @@ func TestBatchSetChannelAutoSwitch(t *testing.T) {
 	assert.Equal(t, 2, *b.AutoSwitchMaxAttempts)
 	assert.Equal(t, 4, *b.AutoSwitchRetryWindowMinutes)
 	valid := `{"ids":[2,1,1],"auto_switch_enabled":true,"auto_switch_retry_window_minutes":120,"auto_switch_max_attempts":10}`
-	for _, invalid := range []string{strings.Replace(valid, "2,1,1", "1,999", 1), strings.Replace(valid, "2,1,1", "1,3", 1), strings.Replace(valid, "120", "121", 1), strings.Replace(valid, "120", "0", 1), strings.Replace(valid, "10}", "11}", 1), strings.Replace(valid, "10}", "1.5}", 1), strings.Replace(valid, "10}", "null}", 1), strings.Replace(valid, "true", "null", 1)} {
+	for _, invalid := range []string{strings.Replace(valid, "2,1,1", "1,999", 1), strings.Replace(valid, "120", "121", 1), strings.Replace(valid, "120", "0", 1), strings.Replace(valid, "10}", "11}", 1), strings.Replace(valid, "10}", "1.5}", 1), strings.Replace(valid, "10}", "null}", 1), strings.Replace(valid, "true", "null", 1)} {
 		post(invalid, false)
 		assert.Equal(t, ch1.OtherSettings, read(1).OtherSettings)
 		assert.Equal(t, ch2.OtherSettings, read(2).OtherSettings)
@@ -257,7 +258,14 @@ func TestBatchSetChannelAutoSwitch(t *testing.T) {
 	}
 	assert.Contains(t, read(1).OtherSettings, "9007199254740993")
 	assert.Equal(t, common.ChannelStatusManuallyDisabled, read(1).Status)
-	assert.Empty(t, read(3).OtherSettings)
+	post(strings.Replace(valid, "2,1,1", "3,4", 1), true)
+	for _, id := range []int{3, 4} {
+		ch := read(id)
+		settings := ch.GetOtherSettings()
+		require.True(t, settings.AutoSwitchEnabled)
+		assert.Equal(t, 120, *settings.AutoSwitchRetryWindowMinutes)
+		assert.Equal(t, 10, *settings.AutoSwitchMaxAttempts)
+	}
 	post(off, true)
 	for _, id := range []int{1, 2} {
 		ch := read(id)
@@ -268,5 +276,5 @@ func TestBatchSetChannelAutoSwitch(t *testing.T) {
 	}
 	var audits int64
 	require.NoError(t, logDB.Model(&model.AuditLog{}).Where("action = ?", "channel.auto_switch_batch_set").Count(&audits).Error)
-	assert.EqualValues(t, 4, audits)
+	assert.EqualValues(t, 5, audits)
 }

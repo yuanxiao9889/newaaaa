@@ -117,14 +117,92 @@ func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+// StreamPingInterval selects the first text ping or the legacy periodic interval.
+// Zero leaves the stream silent. Adaptor opt-outs always take precedence.
+func StreamPingInterval(info *relaycommon.RelayInfo) time.Duration {
+	if info.DisablePing {
+		return 0
+	}
+	if info.TextStreamPingInterval > 0 {
+		return info.TextStreamPingInterval
+	}
+	settings := operation_setting.GetGeneralSetting()
+	if !settings.PingIntervalEnabled {
+		return 0
+	}
+	interval := time.Duration(settings.PingIntervalSeconds) * time.Second
+	if interval <= 0 {
+		interval = DefaultPingInterval
+	}
+	return interval
+}
+
+// The text writer owns both comments and data, so no ping can split an event.
+// Its timer never extends the scanner's independent upstream read timeout.
+func writeTextStream(ctx context.Context, c *gin.Context, info *relaycommon.RelayInfo, dataChan <-chan string, sr *StreamResult, dataHandler func(string, *StreamResult)) {
+	idle := info.TextStreamIdleInterval
+	now := time.Now()
+	var nextPing time.Time
+	switch {
+	case !info.TextStreamLastPing.IsZero():
+		nextPing = info.TextStreamLastPing.Add(idle)
+	case !info.TextStreamStartedAt.IsZero():
+		nextPing = info.TextStreamStartedAt.Add(info.TextStreamPingInterval)
+	default:
+		nextPing = now.Add(info.TextStreamPingInterval)
+	}
+	// Responses may already be past the first deadline. Headers are safe
+	// to commit now, so don't add another full wait before the first ping.
+	timer := time.NewTimer(time.Until(nextPing))
+	defer timer.Stop()
+	for {
+		select {
+		case data, ok := <-dataChan:
+			if !ok {
+				return
+			}
+			sr.reset()
+			before := max(0, c.Writer.Size())
+			dataHandler(data, sr)
+			if sr.IsStopped() {
+				return
+			}
+			// Filtered upstream events may produce no downstream bytes.
+			// Re-arm lazily at the previous deadline instead of resetting
+			// a timer for every token.
+			if c.Writer.Size() > before {
+				nextPing = time.Now().Add(idle)
+			}
+		case <-timer.C:
+			if ctx.Err() != nil || requestContextDone(c) {
+				// Stop pinging but let the data handler drain buffered events.
+				continue
+			}
+			if remaining := time.Until(nextPing); remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
+			if err := PingData(c); err != nil {
+				if requestContextDone(c) {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+				} else {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
+				}
+				return
+			}
+			nextPing = time.Now().Add(idle)
+			timer.Reset(idle)
+		}
+	}
+}
+
 func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
 
 	if resp == nil || dataHandler == nil {
 		return
 	}
 
-	// Finish the request keepalive before changing headers. The scanner owns
-	// subsequent ping and data writes through its shared write mutex.
+	// Finish the request keepalive before changing headers or starting writes.
 	if writer, ok := c.Writer.(*streamKeepAliveWriter); ok {
 		writer.stop()
 	}
@@ -153,14 +231,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		})
 	}
 
-	generalSettings := operation_setting.GetGeneralSetting()
-	pingEnabled := generalSettings.PingIntervalEnabled && !info.DisablePing
-	pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
-	if pingInterval <= 0 {
-		pingInterval = DefaultPingInterval
-	}
-
-	if pingEnabled {
+	pingInterval := StreamPingInterval(info)
+	idlePings := pingInterval > 0 && info.TextStreamPingInterval > 0 && info.TextStreamIdleInterval > 0
+	if pingInterval > 0 && !idlePings {
 		pingTicker = time.NewTicker(pingInterval)
 	}
 
@@ -196,7 +269,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	ctx = context.WithValue(ctx, "stop_chan", stopChan)
 
 	// Handle ping data sending with improved error handling
-	if pingEnabled && pingTicker != nil {
+	if pingTicker != nil {
 		wg.Add(1)
 		gopool.Go(func() {
 			defer func() {
@@ -257,6 +330,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			stop()
 			wg.Done()
 		}()
+		if idlePings {
+			writeTextStream(ctx, c, info, dataChan, sr, dataHandler)
+			return
+		}
 		for data := range dataChan {
 			sr.reset()
 			func() {

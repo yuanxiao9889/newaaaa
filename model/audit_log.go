@@ -48,6 +48,7 @@ type AuditLog struct {
 
 type AuditLogFilter struct {
 	SelfView        bool // Server-selected metadata projection, independent of the viewer's actual role.
+	Action          string
 	UserId          int
 	Username        string
 	Category        string
@@ -163,6 +164,9 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 	}
 	if filter.Category != "" {
 		query = query.Where("category = ?", filter.Category)
+	}
+	if filter.Action != "" {
+		query = query.Where("action = ?", filter.Action)
 	}
 	if filter.TokenRef != "" {
 		query = query.Where("token_ref = ?", filter.TokenRef)

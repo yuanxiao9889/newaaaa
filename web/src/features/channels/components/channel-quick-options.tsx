@@ -166,19 +166,21 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       }),
     disabled: props.disabled,
   })
-  // Legacy Midjourney tasks do not yet report durable final health outcomes.
-  if (props.channelType !== 2 && props.channelType !== 5) {
-    options.push({
-      key: 'auto-switch',
-      label: t('Automatic switching'),
-      description: t(
-        'Retry failed images and videos across compatible channels, or on the same channel when no alternative is available. Repeated failures affect channel health.'
-      ),
-      checked: autoSwitch === true,
-      onCheckedChange: (value) => setOption('auto_switch_enabled', value),
-      disabled: props.disabled,
-    })
-  }
+  options.push({
+    key: 'auto-switch',
+    label: t('Automatic switching'),
+    description:
+      props.channelType === 2 || props.channelType === 5
+        ? t(
+            'The window starts with the first upstream submission and does not restart when switching channels.'
+          )
+        : t(
+            'Retry failed images and videos across compatible channels, or on the same channel when no alternative is available. Repeated failures affect channel health.'
+          ),
+    checked: autoSwitch === true,
+    onCheckedChange: (value) => setOption('auto_switch_enabled', value),
+    disabled: props.disabled,
+  })
   if (MODEL_FETCHABLE_TYPES.has(props.channelType)) {
     options.push({
       key: 'model-check',

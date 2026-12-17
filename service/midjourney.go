@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -139,7 +141,8 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 		return false, errors.New("Midjourney task must be persisted before billing")
 	}
 
-	if billing == nil || billing.GetPreConsumedQuota() != task.Quota {
+	// A later auto group can be cheaper. Settle releases the unused balance.
+	if billing == nil || task.Quota < 0 || billing.GetPreConsumedQuota() < task.Quota {
 		return false, errors.New("Midjourney billing reservation does not match task quota")
 	}
 	if err := billing.Settle(task.Quota); err != nil {
@@ -194,6 +197,27 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		logger.LogError(ctx, common.LogText("Midjourney refund succeeded but clearing the quota failed, task %s: %s", task.MjId, err.Error()))
 	}
 	return true
+}
+
+// MidjourneyRetryCycle uses the first dispatch as the deadline anchor, even
+// when the next attempt is owned by the background poller.
+func MidjourneyRetryCycle(media *model.MediaRetryState, start time.Time) ChannelRetryCycle {
+	budget := MediaRetryBudget(media, start)
+	return ChannelRetryCycle{
+		Enabled: true, Budget: budget,
+		SingleRound: media == nil && (budget.Deadline.IsZero() || !model.CurrentRequestPolicy().RetryCycleEnabled),
+	}
+}
+
+func IndependentMidjourneyRequest(mode int, req *dto.MidjourneyRequest) bool {
+	switch mode {
+	case relayconstant.RelayModeMidjourneyImagine, relayconstant.RelayModeMidjourneyDescribe,
+		relayconstant.RelayModeMidjourneyBlend, relayconstant.RelayModeMidjourneyShorten,
+		relayconstant.RelayModeMidjourneyEdits, relayconstant.RelayModeMidjourneyUpload,
+		relayconstant.RelayModeMidjourneyVideo:
+		return req.TaskId == "" && req.CustomId == ""
+	}
+	return false
 }
 
 func GetMjRequestModel(relayMode int, midjRequest *dto.MidjourneyRequest) (string, *dto.MidjourneyResponse, bool) {
@@ -261,6 +285,9 @@ func CoverPlusActionToNormalAction(midjRequest *dto.MidjourneyRequest) *dto.Midj
 		return MidjourneyErrorWrapper(constant.MjRequestError, "custom_id_is_required")
 	}
 	splits := strings.Split(customId, "::")
+	if len(splits) < 2 || (splits[1] == "JOB" && len(splits) < 3) {
+		return MidjourneyErrorWrapper(constant.MjRequestError, "unknown_action")
+	}
 	var action string
 	if splits[1] == "JOB" {
 		action = splits[2]
@@ -270,6 +297,9 @@ func CoverPlusActionToNormalAction(midjRequest *dto.MidjourneyRequest) *dto.Midj
 
 	if action == "" {
 		return MidjourneyErrorWrapper(constant.MjRequestError, "unknown_action")
+	}
+	if (strings.Contains(action, "upsample") || action == "variation") && len(splits) < 4 {
+		return MidjourneyErrorWrapper(constant.MjRequestError, "index_parse_failed")
 	}
 	if strings.Contains(action, "upsample") {
 		index, err := strconv.Atoi(splits[3])
@@ -314,12 +344,15 @@ func CoverPlusActionToNormalAction(midjRequest *dto.MidjourneyRequest) *dto.Midj
 }
 
 func ConvertSimpleChangeParams(content string) *dto.MidjourneyRequest {
-	split := strings.Split(content, " ")
+	split := strings.Fields(content)
 	if len(split) != 2 {
 		return nil
 	}
 
 	action := strings.ToLower(split[1])
+	if action != "r" && len(action) != 2 {
+		return nil
+	}
 	changeParams := &dto.MidjourneyRequest{}
 	changeParams.TaskId = split[0]
 
@@ -351,7 +384,7 @@ func shouldForwardMidjourneySpeedMode(fullRequestURL string) bool {
 }
 
 // RecordMidjourneyPolicyResponse distinguishes accepted tasks from errors inside
-// HTTP 200 responses. Only a confirmed quota rejection permits failover;
+// HTTP 200 responses. Only a confirmed rejection permits failover;
 // an ambiguous transport failure must never create a duplicate task.
 func RecordMidjourneyPolicyResponse(c *gin.Context, response *dto.MidjourneyResponseWithStatusCode, requestErr error) bool {
 	if response == nil {
@@ -367,7 +400,7 @@ func RecordMidjourneyPolicyResponse(c *gin.Context, response *dto.MidjourneyResp
 	state := RequestPolicy(c)
 	event := PolicyEvent{ChannelID: c.GetInt("channel_id"), Status: response.StatusCode, ErrorCode: strconv.Itoa(response.Response.Code), ErrorSource: "upstream", Decision: PolicyDecision{Action: "failure", Reason: "upstream_failure", Source: "upstream"}}
 	state.AddEvent(event)
-	if requestErr == nil && response.Response.UpstreamQuotaExhausted {
+	if requestErr == nil && (response.Response.UpstreamQuotaExhausted || response.Response.RetryableRejection) {
 		// The controller records the routing decision after applying the retry
 		// budget, task affinity and automatic-disable settings.
 		return false
@@ -380,16 +413,36 @@ func RecordMidjourneyPolicyResponse(c *gin.Context, response *dto.MidjourneyResp
 	return false
 }
 
+// A policy denial is final, even if the provider reports it as a generic error.
+func MidjourneyPolicyDenied(reason string) bool {
+	if common.ShouldStopRetryForSafety("", reason) {
+		return true
+	}
+	switch common.ClassifyPublicError("", reason, 0, false).Code {
+	case "content_policy_violation", "copyright_violation", "request_cancelled", "input_too_large":
+		return true
+	}
+	lower := strings.ToLower(reason)
+	for _, word := range []string{"moderation", "moderator", "unsafe", "banned", "blocked", "safety", "policy", "community guidelines", "restricted", "nsfw", "sensitive", "prohibited", "inappropriate", "prompt rejected", "审核", "违规", "敏感", "违禁", "不合规", "禁止", "拦截", "安全", "取消", "cancel"} {
+		if strings.Contains(lower, word) {
+			return true
+		}
+	}
+	return false
+}
+
 var midjourneyQuotaErrorPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9_])quota_not_enough($|[^a-z0-9_])`)
 
-// midjourneyQuotaRejection accepts native MJ errors and gateway error envelopes.
+// midjourneyRejection accepts native MJ errors and gateway error envelopes.
 // Inspect only error fields, never prompts, properties or arbitrary response text.
-func midjourneyQuotaRejection(body []byte) *dto.MidjourneyResponse {
+func midjourneyRejection(body []byte, status int) *dto.MidjourneyResponse {
 	var envelope struct {
 		Code        any    `json:"code"`
 		Description string `json:"description"`
 		Message     string `json:"message"`
 		Result      any    `json:"result"`
+		TaskID      any    `json:"taskId"`
+		ID          any    `json:"id"`
 		Error       struct {
 			Code    string `json:"code"`
 			Type    string `json:"type"`
@@ -400,18 +453,38 @@ func midjourneyQuotaRejection(body []byte) *dto.MidjourneyResponse {
 		return nil
 	}
 	switch fmt.Sprint(envelope.Code) {
-	case "1", "21", "22":
+	case "1", "21", "22", "24":
 		return nil
 	}
-	if envelope.Result != nil && envelope.Result != "" {
+	if (envelope.Result != nil && envelope.Result != "") || (envelope.TaskID != nil && envelope.TaskID != "") || (envelope.ID != nil && envelope.ID != "") {
 		return nil // A task reference makes replay unsafe, even with an error message.
 	}
 	reason := strings.Join([]string{envelope.Description, envelope.Message, envelope.Error.Message}, " ")
+	if MidjourneyPolicyDenied(reason + " " + envelope.Error.Code + " " + envelope.Error.Type) {
+		return nil
+	}
+	lower := strings.ToLower(reason)
 	if !strings.EqualFold(fmt.Sprint(envelope.Code), "quota_not_enough") &&
 		!strings.EqualFold(envelope.Error.Code, "quota_not_enough") &&
 		!strings.EqualFold(envelope.Error.Type, "quota_not_enough") &&
-		!midjourneyQuotaErrorPattern.MatchString(reason) {
-		return nil
+		!midjourneyQuotaErrorPattern.MatchString(reason) &&
+		!strings.Contains(lower, "credit limit exhausted") && !strings.Contains(lower, "credit limit insufficient") {
+		code, _ := strconv.Atoi(fmt.Sprint(envelope.Code))
+		transient := code == 3 || code == 23 || code == 30 ||
+			((status == http.StatusTooManyRequests || status == http.StatusUnauthorized ||
+				status == http.StatusServiceUnavailable || status == http.StatusInternalServerError) &&
+				strings.TrimSpace(reason) != "" && (code != 0 || envelope.Error.Message != "")) ||
+			(strings.Contains(lower, "--version") && (strings.Contains(lower, "无效") || strings.Contains(lower, "invalid")))
+		for _, marker := range []string{"no available account", "no available channel", "queue full", "rate limit", "too many requests", "insufficient balance", "service unavailable", "unsupported version", "invalid parameter value: --version", "队列已满", "无可用", "余额不足", "版本不支持"} {
+			transient = transient || strings.Contains(lower, marker)
+		}
+		if !transient {
+			return nil
+		}
+		if code == 0 {
+			code = constant.MjRequestError
+		}
+		return &dto.MidjourneyResponse{Code: code, Description: strings.TrimSpace(reason), RetryableRejection: true}
 	}
 	reason = strings.TrimSpace(reason)
 	if !midjourneyQuotaErrorPattern.MatchString(reason) {
@@ -422,15 +495,24 @@ func midjourneyQuotaRejection(body []byte) *dto.MidjourneyResponse {
 
 func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestURL string) (*dto.MidjourneyResponseWithStatusCode, []byte, error) {
 	var nullBytes []byte
-	//var requestBody io.Reader
-	//requestBody = c.Request.Body
-	// read request body to json, delete accountFilter and notifyHook
+	// Apply gateway filters before retaining the payload for failover.
 	var mapResult map[string]any
 	// if get request, no need to read request body
 	if c.Request.Method != "GET" {
 		err := common.DecodeJson(c.Request.Body, &mapResult)
 		if err != nil {
 			return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "read_request_body_failed", http.StatusInternalServerError), nullBytes, err
+		}
+		if id := c.GetString("mj_upstream_task_id"); id != "" {
+			if _, ok := mapResult["taskId"]; ok {
+				mapResult["taskId"] = id
+			}
+			if c.GetBool("mj_simple_change") {
+				content, _ := mapResult["content"].(string)
+				if fields := strings.Fields(content); len(fields) == 2 {
+					mapResult["content"] = id + " " + fields[1]
+				}
+			}
 		}
 		if !setting.MjAccountFilterEnabled {
 			delete(mapResult, "accountFilter")
@@ -441,8 +523,6 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 		if !shouldForwardMidjourneySpeedMode(fullRequestURL) {
 			delete(mapResult, "speedMode")
 		}
-		//req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
-		// make new request with mapResult
 	}
 	if setting.MjModeClearEnabled {
 		if prompt, ok := mapResult["prompt"].(string); ok {
@@ -457,51 +537,73 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 	if err != nil {
 		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "marshal_request_body_failed", http.StatusInternalServerError), nullBytes, err
 	}
-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, strings.NewReader(string(reqBody)))
+	if c.GetBool("mj_capture_submit") {
+		c.Set("mj_submit_body", reqBody)
+	}
+	if c.Request.Body != nil {
+		defer c.Request.Body.Close()
+	}
+	return sendMidjourneyRequest(c.Request.Context(), timeout, c.Request.Method, fullRequestURL, c.Request.Header, reqBody, common.GetContextKeyString(c, constant.ContextKeyChannelKey))
+}
+
+// ResubmitMidjourney reuses the sanitized submission, without entering the
+// user-facing controller, reserving funds or creating a second public task.
+func ResubmitMidjourney(ctx context.Context, channel *model.Channel, retry *model.MidjourneyRetryState) (*dto.MidjourneyResponseWithStatusCode, error) {
+	key, _, keyErr := channel.GetNextEnabledKey()
+	if keyErr != nil {
+		return nil, keyErr
+	}
+	headers := make(http.Header)
+	headers.Set("Content-Type", "application/json")
+	resp, _, err := sendMidjourneyRequest(ctx, 60*time.Second, http.MethodPost, strings.TrimRight(channel.GetBaseURL(), "/")+retry.Path, headers, retry.Body, key)
+	return resp, err
+}
+
+func sendMidjourneyRequest(parent context.Context, timeout time.Duration, method, fullRequestURL string, headers http.Header, reqBody []byte, auth string) (*dto.MidjourneyResponseWithStatusCode, []byte, error) {
+	var nullBytes []byte
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	if method == http.MethodPost && strings.HasPrefix(fullRequestURL, XinfengBase+"/") {
+		path, _, _ := strings.Cut(strings.TrimPrefix(fullRequestURL, XinfengBase), "?")
+		return submitXinfeng(ctx, path, reqBody, auth)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullRequestURL, bytes.NewReader(reqBody))
 	if err != nil {
 		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "create_request_failed", http.StatusInternalServerError), nullBytes, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	// 使用带有超时的 context 创建新的请求
-	req = req.WithContext(ctx)
-	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
-	req.Header.Set("Accept", c.Request.Header.Get("Accept"))
-	auth := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
+	req.Header.Set("Content-Type", headers.Get("Content-Type"))
+	req.Header.Set("Accept", headers.Get("Accept"))
 	if auth != "" {
 		auth = strings.TrimPrefix(auth, "Bearer ")
 		req.Header.Set("mj-api-secret", auth)
 		req.Header.Set("Authorization", "Bearer "+auth)
 	}
-	defer cancel()
 	resp, err := GetHttpClient().Do(req)
 	if err != nil {
 		common.SysLog(common.LogText("do request failed: %s", err.Error()))
-		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "do_request_failed", http.StatusInternalServerError), nullBytes, err
+		failure := MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "do_request_failed", http.StatusInternalServerError)
+		// A connection failure before the first write is safe. A timeout or
+		// disconnect while awaiting a response is not proof of rejection.
+		var requestErr *url.Error
+		var op *net.OpError
+		if errors.As(err, &requestErr) && requestErr.URL == req.URL.String() && errors.As(err, &op) && op.Op == "dial" && parent.Err() == nil {
+			failure.Response.RetryableRejection = true
+			return failure, nullBytes, nil
+		}
+		return failure, nullBytes, err
 	}
+	defer CloseResponseBodyGracefully(resp)
 	statusCode := resp.StatusCode
-	//if statusCode != 200  {
-	//	return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "bad_response_status_code", statusCode), nullBytes, nil
-	//}
-	err = req.Body.Close()
-	if err != nil {
-		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "close_request_body_failed", statusCode), nullBytes, err
-	}
-	err = c.Request.Body.Close()
-	if err != nil {
-		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "close_request_body_failed", statusCode), nullBytes, err
-	}
 	var midjResponse dto.MidjourneyResponse
 	var midjourneyUploadsResponse dto.MidjourneyUploadResponse
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "read_response_body_failed", statusCode), nullBytes, err
 	}
-	CloseResponseBodyGracefully(resp)
-	logger.LogDebug(c, "midjourney response body: %s", responseBody)
 	if len(responseBody) == 0 {
 		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "empty_response_body", statusCode), responseBody, nil
 	} else {
-		if rejection := midjourneyQuotaRejection(responseBody); rejection != nil {
+		if rejection := midjourneyRejection(responseBody, statusCode); rejection != nil {
 			return &dto.MidjourneyResponseWithStatusCode{StatusCode: statusCode, Response: *rejection}, responseBody, nil
 		}
 		err = common.Unmarshal(responseBody, &midjResponse)

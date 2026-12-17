@@ -22,6 +22,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
+import type { PolicyConfig } from '../api'
 import { RoutingPolicySection } from '../routing-section'
 
 const options = {
@@ -56,12 +57,14 @@ const options = {
   AutomaticRetryStatusCodes: '429,500-503',
 }
 let currentOptions: Record<string, string>
+let streamStats: PolicyConfig['text_stream_stats']
 let client: QueryClient
 beforeEach(() => {
   client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   currentOptions = { ...options }
+  streamStats = undefined
   vi.spyOn(api, 'get').mockImplementation(async (url) => ({
     data: {
       success: true,
@@ -69,6 +72,7 @@ beforeEach(() => {
         url === '/api/option/request_policy'
           ? {
               options: currentOptions,
+              text_stream_stats: streamStats,
             }
           : {
               enabled: true,
@@ -1057,6 +1061,132 @@ it.each([
     expect(api.patch).not.toHaveBeenCalled()
   }
 )
+
+it('saves text stream overrides independently from the global and media policies', async () => {
+  show()
+  const ping = await screen.findByRole('switch', { name: 'Send heartbeats' })
+  const first = screen.getByRole('spinbutton', {
+    name: 'First heartbeat (seconds)',
+  })
+  const idle = screen.getByRole('spinbutton', {
+    name: 'Idle interval (seconds)',
+  })
+  const window = screen.getByRole('spinbutton', {
+    name: 'Retry window (seconds)',
+  })
+  const retries = screen.getByRole('spinbutton', {
+    name: 'Maximum extra attempts',
+  })
+  expect(ping).toBeChecked()
+  expect(first).toHaveValue(5)
+  expect(idle).toHaveValue(15)
+  expect(window).toHaveValue(12)
+  expect(retries).toHaveValue(2)
+  expect(
+    screen.queryByText('Text streams on this instance in the last hour')
+  ).not.toBeInTheDocument()
+  fireEvent.change(first, { target: { value: '1' } })
+  fireEvent.change(idle, { target: { value: '3600' } })
+  await userEvent.click(ping)
+  expect(first).toBeDisabled()
+  expect(idle).toBeDisabled()
+  expect(window).toBeEnabled()
+  expect(retries).toBeEnabled()
+  fireEvent.change(window, { target: { value: '9' } })
+  fireEvent.change(retries, { target: { value: '0' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() =>
+    expect(api.patch).toHaveBeenCalledWith('/api/option/request_policy', {
+      options: {
+        TextStreamPingEnabled: 'false',
+        TextStreamPingSeconds: '1',
+        TextStreamIdleSeconds: '3600',
+        TextStreamRetrySeconds: '9',
+        TextStreamMaxRetries: '0',
+      },
+    })
+  )
+  expect(ping).not.toBeChecked()
+  expect(retries).toHaveValue(0)
+})
+
+it('rejects invalid heartbeat and retry limits before saving', async () => {
+  show()
+  await screen.findByRole('switch', { name: 'Send heartbeats' })
+  const fields = [
+    ['First heartbeat (seconds)', '0'],
+    ['Idle interval (seconds)', '3601'],
+    ['Retry window (seconds)', '2.5'],
+    ['Maximum extra attempts', '100'],
+  ].map(([name, value]) => {
+    const input = screen.getByRole('spinbutton', { name })
+    fireEvent.change(input, { target: { value } })
+    return input
+  })
+  await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => {
+    for (const field of fields) {
+      expect(field).toHaveAttribute('aria-invalid', 'true')
+    }
+  })
+  expect(api.patch).not.toHaveBeenCalled()
+})
+
+it('can turn off heartbeats without submitting an invalid pending interval', async () => {
+  currentOptions.TextStreamIdleSeconds = '45'
+  show()
+  const idle = await screen.findByRole('spinbutton', {
+    name: 'Idle interval (seconds)',
+  })
+  fireEvent.change(idle, { target: { value: '0' } })
+  await userEvent.click(screen.getByRole('switch', { name: 'Send heartbeats' }))
+  expect(idle).toBeDisabled()
+  expect(idle).toHaveValue(45)
+  await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() =>
+    expect(api.patch).toHaveBeenCalledWith('/api/option/request_policy', {
+      options: { TextStreamPingEnabled: 'false' },
+    })
+  )
+})
+
+it('shows local text stream outcomes and only reports first data latency with samples', async () => {
+  streamStats = {
+    total: 42,
+    completed: 32,
+    canceled_before_data: 5,
+    disconnected_after_data: 3,
+    failed: 2,
+    retried: 11,
+    recovered: 7,
+    first_data_samples: 35,
+    avg_first_data_ms: 1234,
+  }
+  show()
+  const summary = await screen.findByRole('region', {
+    name: 'Text streams on this instance in the last hour',
+  })
+  expect(summary).toHaveTextContent('Canceled before first data5')
+  expect(summary).toHaveTextContent('Disconnected after first data3')
+  expect(summary).toHaveTextContent('Overall disconnect rate19.05%')
+  expect(summary).toHaveTextContent('Succeeded after retry7')
+  expect(summary).toHaveTextContent('Retry success rate63.64%')
+  expect(summary).toHaveTextContent('Average time to first data (ms)1,234')
+  streamStats = {
+    ...streamStats,
+    first_data_samples: 0,
+    retried: 0,
+    recovered: 0,
+  }
+  await act(() => client.invalidateQueries({ queryKey: ['request-policy'] }))
+  await waitFor(() =>
+    expect(summary).not.toHaveTextContent('Average time to first data (ms)')
+  )
+  expect(summary).not.toHaveTextContent('Retry success rate')
+  streamStats = { ...streamStats, total: 0 }
+  await act(() => client.invalidateQueries({ queryKey: ['request-policy'] }))
+  await waitFor(() => expect(summary).not.toBeInTheDocument())
+})
 
 it('channel cycling and time budget save together and the duration follows its switch', async () => {
   show()

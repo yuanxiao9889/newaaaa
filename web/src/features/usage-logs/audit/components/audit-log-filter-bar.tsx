@@ -124,6 +124,21 @@ export function AuditLogFilterBar(props: {
           onChange={props.onTokenScopeChange}
         />
       )}
+      {props.systemOnly && (
+        <AuditFilterSelect
+          label={t('Alert rule')}
+          value={props.filters.action ?? 'all'}
+          options={[
+            { value: 'all', label: t('All categories') },
+            { value: 'registration.burst', label: t('Registration risk') },
+          ]}
+          onChange={(value) =>
+            props.onChange({
+              action: value === 'registration.burst' ? value : undefined,
+            })
+          }
+        />
+      )}
       {!props.accessOnly && !props.systemOnly && (
         <AuditFilterSelect
           label={t('Category')}
@@ -198,6 +213,7 @@ export function AuditLogFilterBar(props: {
     [
       props.filters.success,
       props.filters.category,
+      props.filters.action,
       props.tokenScope !== props.defaultTokenScope,
     ].filter(Boolean).length
   const hasFilters =

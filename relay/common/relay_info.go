@@ -118,6 +118,14 @@ type RelayInfo struct {
 	IsFirstRequest     bool
 	AudioUsage         bool
 	ReasoningEffort    string
+
+	// Request-local heartbeat schedule. The upstream wait owns these times
+	// until its pinger has joined, then the downstream scanner takes over.
+	TextStreamPingInterval time.Duration
+	TextStreamIdleInterval time.Duration
+	TextStreamStartedAt    time.Time
+	TextStreamLastPing     time.Time
+
 	// ReasoningConversion is the suffix-derived reasoning intent attached
 	// after model mapping. Converters read it via ReasoningState().
 	ReasoningConversion *dto.ReasoningConversionState

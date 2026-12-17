@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -93,6 +94,7 @@ func TestTransferDatabaseAndHTTPContract(t *testing.T) {
 			// Additive migration over existing relay policy/request tables, followed
 			// by repeated startup with live asset metadata below.
 			require.NoError(t, db.AutoMigrate(&model.ReferenceAsset{}, &model.ReferencePreparation{}, &model.ReferenceAdmission{}))
+			testAgentReceiptMatrix(t, db)
 			testDirectReferenceContract(t, db)
 
 			first, err := model.LoadTransferPolicy()
@@ -195,6 +197,30 @@ func TestTransferDatabaseAndHTTPContract(t *testing.T) {
 			assert.Contains(t, largeResult, `"state":"succeeded"`)
 			assert.NotContains(t, largeResult, "response_body_base64")
 
+			// Repetitive missing reads must not result in a cached permission to replay.
+			delayedKey := "late-receipt-" + dialect + "-0001"
+			readDelayed := func(owner string) *httptest.ResponseRecorder {
+				return send("GET", "/v1/transfer/requests/"+delayedKey, "", "", owner, "")
+			}
+			for range 6 {
+				res := readDelayed("1")
+				require.Equal(t, 200, res.Code)
+				require.Contains(t, res.Body.String(), "not_registered")
+			}
+			blocked := readDelayed("1")
+			require.Equal(t, 429, blocked.Code)
+			assert.NotEmpty(t, blocked.Header().Get("Retry-After"))
+			assert.Equal(t, "private, no-store", blocked.Header().Get("Cache-Control"))
+			assert.NotContains(t, blocked.Body.String(), "not_registered")
+			assert.Equal(t, 200, readDelayed("2").Code)
+			beforeLate := dispatches.Load()
+			require.Equal(t, 200, send("POST", path, delayedKey, body, "1", "").Code)
+			for range 8 {
+				require.Contains(t, readDelayed("1").Body.String(), `"state":"succeeded"`)
+			}
+			assert.Equal(t, beforeLate+1, dispatches.Load())
+			service.ResetReceiptPoll(2, delayedKey)
+
 			before := dispatches.Load()
 			var group sync.WaitGroup
 			for range 12 {
@@ -264,7 +290,9 @@ func TestTransferDatabaseAndHTTPContract(t *testing.T) {
 			_, owned, err := model.ClaimTransferRequest(1, key, record.Digest)
 			require.NoError(t, err)
 			assert.False(t, owned, "migration never resets registrations")
-			assert.Equal(t, http.StatusOK, send("GET", "/v1/transfer/capabilities", "", "", "1", "").Code)
+			capability := send("GET", "/v1/transfer/capabilities", "", "", "1", "")
+			assert.Equal(t, http.StatusOK, capability.Code)
+			assert.Contains(t, capability.Body.String(), `"bridge_file_level":0`)
 		})
 	}
 }
@@ -542,4 +570,358 @@ func TestBridgeCapacitySettingsContract(t *testing.T) {
 	assert.NoError(t, service.ValidateBridgeGatewayConfig(config))
 	config.Capacity = nil // v2 runtime keeps existing cache controls, not invented limits.
 	assert.NoError(t, service.ValidateBridgeGatewayConfig(config))
+}
+
+func testAgentReceiptMatrix(t *testing.T, db *gorm.DB) {
+	require.NoError(t, db.AutoMigrate(&model.AgentReceipt{}))
+	defer func() { require.NoError(t, db.Migrator().DropTable(&model.AgentReceipt{})) }()
+	s, err := newAgentStore(t.TempDir(), strings.Repeat("ae", 32), []string{strings.Repeat("c", 64)})
+	require.NoError(t, err)
+	key := "assistant-" + strings.Repeat("1", 64)
+	makeRow := func(i int) model.AgentReceipt {
+		return model.AgentReceipt{UserID: 1, TokenID: 7, RequestKey: key, Execution: fmt.Sprint("exec", i), Digest: strings.Repeat("d", 64), State: "running", Billing: "pending"}
+	}
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+	for i := range 12 {
+		wg.Go(func() {
+			row := makeRow(i)
+			won, err := row.Claim()
+			assert.NoError(t, err)
+			if won {
+				wins.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	require.EqualValues(t, 1, wins.Load())
+	r, err := model.AgentLookup(1, key)
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	other, err := model.AgentLookup(2, key)
+	require.NoError(t, err)
+	require.Nil(t, other)
+	early := makeRow(91)
+	early.RequestKey = "canvas-v1-" + strings.Repeat("9", 64)
+	claimed, err := early.Claim()
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NoError(t, early.Ack())
+	require.NoError(t, early.Finish("completed", "settled", 7, 0))
+	require.NoError(t, early.Ack())
+	checked, err := model.AgentLookup(1, early.RequestKey)
+	require.NoError(t, err)
+	require.Positive(t, checked.ExpiresAt)
+	require.LessOrEqual(t, checked.ExpiresAt, time.Now().Unix())
+	require.Equal(t, 7, checked.Quota)
+	require.NoError(t, db.Delete(&early).Error)
+	result := agentResult{Kind: "control", Text: "private answer"}
+	n, err := s.save(r, result)
+	require.NoError(t, err)
+	require.NoError(t, r.Finish("completed", "settled", 23, n))
+	require.NoError(t, r.Finish("failed", "refund_requested", 0, 0))
+	require.NoError(t, db.AutoMigrate(&model.AgentReceipt{}))
+	orphan := s.file(&model.AgentReceipt{Execution: "crash-before-sql"})
+	require.NoError(t, os.WriteFile(orphan, []byte("orphan"), 0600))
+	otherFile := filepath.Join(s.dir, "unrelated.agent")
+	require.NoError(t, os.WriteFile(otherFile, []byte("other"), 0600))
+	require.NoError(t, s.restore())
+	require.NoError(t, s.restore())
+	require.Equal(t, n, s.used)
+	require.NoFileExists(t, orphan)
+	require.FileExists(t, otherFile)
+	data, err := os.ReadFile(s.file(r))
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), result.Text)
+	r, err = model.AgentLookup(1, key)
+	require.NoError(t, err)
+	require.Equal(t, "completed", r.State)
+	require.Equal(t, 23, r.Quota)
+	got, err := s.load(r)
+	require.NoError(t, err)
+	assert.Equal(t, result, got)
+	require.NoError(t, r.Ack())
+	require.NoError(t, s.clean())
+	assert.NoFileExists(t, s.file(r))
+	row := makeRow(21)
+	won, err := row.Claim()
+	require.NoError(t, err)
+	assert.False(t, won)
+	r, err = model.AgentLookup(1, key)
+	require.NoError(t, err)
+	assert.Equal(t, "expired", r.State)
+	assert.Equal(t, "settled", r.Billing)
+
+	// Measure the same TTL cleanup path over more than one 128-row batch.
+	var expired []model.AgentReceipt
+	for i := 0; i < 160; i++ {
+		rec := makeRow(1000 + i)
+		rec.RequestKey = fmt.Sprintf("assistant-%064x", 1000+i)
+		rec.State = "completed"
+		rec.ExpiresAt = time.Now().Unix() - 1
+		rec.Bytes, err = s.save(&rec, agentResult{Kind: "source", Text: strings.Repeat("x", 4096)})
+		require.NoError(t, err)
+		expired = append(expired, rec)
+	}
+	require.NoError(t, db.CreateInBatches(&expired, 32).Error)
+	started := time.Now()
+	require.NoError(t, s.clean())
+	elapsed := time.Since(started)
+	require.Zero(t, s.used)
+	for i := range expired {
+		require.NoFileExists(t, s.file(&expired[i]))
+	}
+	conn, err := db.DB()
+	require.NoError(t, err)
+	stats := conn.Stats()
+	t.Logf("Agent cleanup %s: 160 bodies in %s, connections open=%d in_use=%d max=%d waits=%d", db.Dialector.Name(), elapsed, stats.OpenConnections, stats.InUse, stats.MaxOpenConnections, stats.WaitCount)
+	testCanvasTextLifecycle(t, db)
+}
+func TestAgentStreamTerminal(t *testing.T) {
+	for _, v := range []struct {
+		frame string
+		ok    bool
+	}{
+		{`{"type":"response.output_text.delta","delta":"unfinished"}`, false},
+		{`{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"result"}]}]}}`, true},
+		{`{"choices":[{"delta":{"tool_calls":[{"function":{"name":"assistant_control","arguments":"{"}}]},"finish_reason":"tool_calls"}]}`, false},
+		{`{"choices":[{"delta":{"tool_calls":[{"function":{"name":"assistant_control","arguments":"{\"action\":null}"}}]},"finish_reason":"tool_calls"}]}`, true},
+		{`{"choices":[{"delta":{"content":"blocked"},"finish_reason":"content_filter"}]}`, false},
+	} {
+		var s agentStream
+		wire := []byte("data: " + v.frame + "\n\ndata: [DONE]\n\n")
+		s.push(wire[:17])
+		s.push(wire[17:])
+		_, ok := s.result("control")
+		assert.Equal(t, v.ok, ok)
+	}
+}
+
+type lostSubscriber struct{ gin.ResponseWriter }
+
+func (w lostSubscriber) FlushError() error { return io.ErrClosedPipe }
+
+func TestAgentSubscriberLoss(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	detached := 0
+	w := &agentWriter{ResponseWriter: lostSubscriber{c.Writer}, detach: func() { detached++ }}
+	c.Writer = w
+	_, _ = w.WriteString("data: " + `{"choices":[{"delta":{"content":"one"}}]}` + "\n\n")
+	require.NoError(t, helper.FlushWriter(c))
+	_, _ = w.WriteString("data: " + `{"choices":[{"delta":{"content":" two"},"finish_reason":"stop"}]}` + "\n\n")
+	require.NoError(t, helper.FlushWriter(c))
+	require.Equal(t, 1, detached)
+	got, ok := w.stream.result("source")
+	require.True(t, ok)
+	require.Equal(t, "one two", got.Text)
+}
+
+func testCanvasTextLifecycle(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	device := strings.Repeat("f", 64)
+	store, err := newAgentStore(t.TempDir(), strings.Repeat("ae", 32), []string{agentHash([]byte(device))})
+	require.NoError(t, err)
+	old := agents
+	agents = store
+	defer func() { agents = old }()
+	const path = "/v1/responses"
+	const input = `{"stream":true,"input":"chapter 3"}`
+	key := "canvas-v1-" + strings.Repeat("7", 64)
+	api := gin.New()
+	calls := 0
+	api.Use(func(c *gin.Context) {
+		c.Set("id", 1)
+		c.Set("token_id", 7)
+		c.Set(common.RequestIdKey, fmt.Sprintf("canvas-run-%d", calls))
+		c.Next()
+	})
+	api.POST("/authorize", AuthorizeAgent)
+	api.POST(path, middleware.TransferRequestGuard, AgentTextGuard, func(c *gin.Context) {
+		calls++
+		require.True(t, c.GetBool("agent_receipt"))
+		require.Empty(t, c.GetHeader("X-Canvas-Receipt"))
+		require.Empty(t, c.GetHeader("Idempotency-Key"))
+		c.Set("agent_billing", "settled")
+		c.Set("agent_quota", 37)
+		c.Header("Content-Type", "text/event-stream")
+		_, err := c.Writer.Write([]byte("data: " + `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"scene 03"}]}]}}` + "\n\n"))
+		require.NoError(t, err)
+	})
+	api.GET("/result/:key", AgentControl)
+	api.POST("/result/:key/ack", AgentControl)
+	ticket := ""
+	send := func(method, url, payload string, code int) []byte {
+		req := httptest.NewRequest(method, url, strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		if url == path {
+			req.Header.Set("Idempotency-Key", "canvas-a1-"+key)
+			req.Header.Set("X-Canvas-Receipt", ticket)
+		} else {
+			req.Header.Set("X-Canvas-Installation", device)
+		}
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, req)
+		require.Equal(t, code, w.Code)
+		return w.Body.Bytes()
+	}
+	data, err := common.Marshal(agentTicket{ID: key, Kind: "source", Digest: agentHash([]byte(input)), Path: path})
+	require.NoError(t, err)
+	var auth struct{ Ticket string }
+	require.NoError(t, common.Unmarshal(send("POST", "/authorize", string(data), 200), &auth))
+	ticket = auth.Ticket
+	send("POST", path, input+" ", 403)
+	send("POST", path, input, 200)
+	send("POST", path, input, 409)
+	var result struct {
+		State, Billing string
+		Result         agentResult
+	}
+	require.NoError(t, common.Unmarshal(send("GET", "/result/"+key, "", 200), &result))
+	require.Equal(t, "completed", result.State)
+	require.Equal(t, "settled", result.Billing)
+	require.Equal(t, agentResult{Kind: "source", Text: "scene 03"}, result.Result)
+	send("POST", "/result/"+key+"/ack", "", 200)
+	send("POST", path, input, 409)
+	row, err := model.AgentLookup(1, key)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.LessOrEqual(t, row.ExpiresAt, time.Now().Unix())
+	require.Equal(t, 37, row.Quota)
+	require.Equal(t, 1, calls)
+	var count int64
+	require.NoError(t, db.Model(&model.TransferRequest{}).Count(&count).Error)
+	require.Zero(t, count)
+}
+
+func TestCanvasTextAuthorization(t *testing.T) {
+	device := strings.Repeat("b", 64)
+	s, err := newAgentStore(t.TempDir(), strings.Repeat("13", 32), []string{agentHash([]byte(device))})
+	require.NoError(t, err)
+	old := agents
+	agents = s
+	defer func() { agents = old }()
+	id := "canvas-v1-" + strings.Repeat("9", 64)
+	body := `{"stream":true,"input":"scene","prompt_cache_key":"oopii-v1-script-0123456789abcdef0123456789abcdef01234567"}`
+	path := "/v1/responses"
+	require.Equal(t, 1, agentCapabilities()["canvas_text_version"])
+	for _, tc := range []struct {
+		key, kind, installation string
+		status                  int
+	}{
+		{id, "source", device, 200}, {id, "control", device, 400}, {id, "source", "", 403},
+		{id, "source", strings.Repeat("c", 64), 403}, {id + "x", "source", device, 400},
+		{"canvas-v1-" + strings.Repeat("g", 64), "source", device, 400},
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("id", 1)
+		c.Set("token_id", 2)
+		data, err := common.Marshal(agentTicket{ID: tc.key, Kind: tc.kind, Digest: agentHash([]byte(body)), Path: path})
+		require.NoError(t, err)
+		c.Request = httptest.NewRequest("POST", "/v1/transfer/agent/authorize", bytes.NewReader(data))
+		c.Request.Header.Set("X-Canvas-Installation", tc.installation)
+		AuthorizeAgent(c)
+		require.Equal(t, tc.status, w.Code)
+		if w.Code != http.StatusOK {
+			continue
+		}
+		var granted struct{ Ticket string }
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &granted))
+		c.Request = httptest.NewRequest("POST", path, strings.NewReader(body))
+		_, ok := s.verify(c, granted.Ticket)
+		require.True(t, ok)
+		c.Set("token_id", 3)
+		_, ok = s.verify(c, granted.Ticket)
+		require.False(t, ok)
+	}
+	for _, header := range []string{"", "invalid-ticket"} {
+		router := gin.New()
+		router.POST(path, middleware.TransferRequestGuard, AgentTextGuard, func(*gin.Context) { t.Fatal("invalid ticket reached dispatch") })
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req.Header.Set("Idempotency-Key", "canvas-a1-"+id)
+		req.Header.Set("X-Canvas-Receipt", header)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, 403, w.Code)
+	}
+}
+
+func TestAgentBridgeIdentity(t *testing.T) {
+	dev := strings.Repeat("0", 64)
+	hash := agentHash([]byte(dev))
+	s, err := newAgentStore(t.TempDir(), strings.Repeat("13", 32), []string{hash})
+	require.NoError(t, err)
+	old := agents
+	agents = s
+	defer func() { agents = old }()
+	body := `{"stream":true,"input":"test","prompt_cache_key":"oopii-v1-agent-0123456789abcdef0123456789abcdef01234567"}`
+	path := "/v1/responses"
+	id := "assistant-" + strings.Repeat("a", 64)
+	ticket := func(exp int64) string {
+		b, err := common.Marshal(agentTicket{User: 1, Token: 2, Device: hash, ID: id, Kind: "source", Path: path, Digest: agentHash([]byte(body)), Until: exp})
+		require.NoError(t, err)
+		return base64.RawURLEncoding.EncodeToString(append(b, s.mac(b)...))
+	}
+	good := ticket(time.Now().Unix() + 60)
+	for _, v := range []struct {
+		uid, token        int
+		raw, key, content string
+	}{
+		{1, 2, good, id, strings.Replace(body, "v1-agent", "v1-shots", 1)}, {2, 2, good, id, body}, {1, 3, good, id, body}, {1, 2, good, id, body + " "},
+		{1, 2, ticket(1), id, body}, {1, 2, good + "x", id, body}, {1, 2, good, id + "b", body}, {1, 2, "", id, body},
+	} {
+		w := httptest.NewRecorder()
+		router := gin.New()
+		router.POST(path, func(c *gin.Context) { c.Set("id", v.uid); c.Set("token_id", v.token); c.Next() }, middleware.TransferRequestGuard, AgentTextGuard,
+			func(*gin.Context) { t.Fatal("unverified request reached billing") })
+		req := httptest.NewRequest("POST", path, strings.NewReader(v.content))
+		req.Header.Set("X-Canvas-Receipt", v.raw)
+		req.Header.Set("Idempotency-Key", "canvas-a1-"+v.key)
+		router.ServeHTTP(w, req)
+		require.Equal(t, 403, w.Code)
+	}
+}
+
+func TestAgentStoreLimits(t *testing.T) {
+	s, err := newAgentStore(t.TempDir(), strings.Repeat("ed", 32), []string{strings.Repeat("c", 64)})
+	require.NoError(t, err)
+	r := &model.AgentReceipt{Execution: "test", Digest: "original"}
+	s.used = agentCapacity * 9 / 10
+	require.False(t, s.available())
+	s.used = agentCapacity - 1
+	_, err = s.save(r, agentResult{Kind: "control", Text: "full"})
+	require.Error(t, err)
+	require.EqualValues(t, agentCapacity-1, s.used)
+	s.used = 0
+	_, err = s.save(r, agentResult{Kind: "source", Text: strings.Repeat("a", agentLimit)})
+	require.Error(t, err)
+	n, err := s.save(r, agentResult{Kind: "source", Text: "ok"})
+	require.NoError(t, err)
+	_, err = s.save(r, agentResult{Kind: "source", Text: "overwrite"})
+	require.Error(t, err)
+	require.Equal(t, n, s.used)
+	r.Digest = "modified"
+	_, err = s.load(r)
+	require.Error(t, err)
+	r.Digest = "original"
+	got, err := s.load(r)
+	require.NoError(t, err)
+	require.Equal(t, "ok", got.Text)
+}
+func BenchmarkAgentStreamCapture(b *testing.B) {
+	for _, size := range []int{4096, 65536, 315000} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			frame := []byte("data: " + `{"choices":[{"delta":{"content":"` + strings.Repeat("x", size) + `"},"finish_reason":"stop"}]}` + "\n\n")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var s agentStream
+				s.push(frame)
+				if _, ok := s.result("source"); !ok {
+					b.Fatal("capture")
+				}
+			}
+		})
+	}
 }

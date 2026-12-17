@@ -113,6 +113,9 @@ func ApplyMidjourneyUpdateToAsyncTask(task *model.Task, update dto.MidjourneyDto
 	}
 	task.Status = MidjourneyStatusToTaskStatus(update.Status, update.Progress, update.FailReason, 0)
 	task.Progress = midjourneyProgress(update.Progress, update.Status, update.FailReason)
+	if task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
+		task.PrivateData.MidjourneyRetry = nil
+	}
 	task.FailReason = update.FailReason
 	if update.SubmitTime != 0 {
 		task.SubmitTime = normalizeMidjourneyTimestamp(update.SubmitTime)

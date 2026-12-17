@@ -341,7 +341,10 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	usingGroup := retry.TokenGroup
 	var channel *model.Channel
 	var selectGroup string
-	if retry.GetRetry() == 0 {
+	// A configured MJ version allowlist takes precedence over session affinity.
+	// Bound actions and explicit pins are resolved separately.
+	order, routeErr := midjourneyOrder(c, modelName)
+	if retry.GetRetry() == 0 && order == nil && routeErr == nil {
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			affinityUsable := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)
@@ -350,7 +353,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
 				// Soft affinity must not pin traffic to a cooling automatic
 				// channel or prevent recovery to the administrator's priority.
-				if preferred.GetOtherSettings().AutoSwitchEnabled && RequestPolicy(c).SessionMode != "strict" {
+				if (preferred.GetOtherSettings().AutoSwitchEnabled || c.GetBool("mj_independent")) && RequestPolicy(c).SessionMode != "strict" {
 					affinitySatisfied = false
 				}
 			}
@@ -363,7 +366,8 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 							channel = preferred
 							affinityUsable = true
-							MarkChannelAffinityUsed(c, g, preferred.Id)
+							channel = canvasCachePeer(c, channel, g, modelName, constraints.Filters)
+							MarkChannelAffinityUsed(c, g, channel.Id)
 							break
 						}
 					}
@@ -371,7 +375,8 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 					channel = preferred
 					selectGroup = usingGroup
 					affinityUsable = true
-					MarkChannelAffinityUsed(c, usingGroup, preferred.Id)
+					channel = canvasCachePeer(c, channel, usingGroup, modelName, constraints.Filters)
+					MarkChannelAffinityUsed(c, usingGroup, channel.Id)
 				}
 			}
 			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {

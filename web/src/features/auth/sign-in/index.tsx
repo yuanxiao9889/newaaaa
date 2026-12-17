@@ -23,12 +23,21 @@ import { useStatus } from '@/hooks/use-status'
 
 import { AuthLayout } from '../auth-layout'
 import { TermsFooter } from '../components/terms-footer'
+import { CanvasSignIn } from './components/canvas-sign-in'
 import { UserAuthForm } from './components/user-auth-form'
 
 export function SignIn() {
   const { t } = useTranslation()
-  const { redirect } = useSearch({ from: '/(auth)/sign-in' })
+  const { redirect, canvas } = useSearch({ from: '/(auth)/sign-in' })
   const { status } = useStatus()
+
+  if (canvas) {
+    return (
+      <AuthLayout>
+        <CanvasSignIn key={canvas} flow={canvas} />
+      </AuthLayout>
+    )
+  }
 
   return (
     <AuthLayout>

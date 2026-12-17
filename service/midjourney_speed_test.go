@@ -174,3 +174,64 @@ func TestShouldForwardMidjourneySpeedModeOnlyMatchesT8StarAPIHost(t *testing.T) 
 		assert.Equal(t, test.want, shouldForwardMidjourneySpeedMode(test.url), test.url)
 	}
 }
+
+func TestXinfengMJLifecycle(t *testing.T) {
+	old := httpClient
+	t.Cleanup(func() { httpClient = old })
+	var posts int
+	var idem string
+	var lost bool
+	httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, "Bearer fixture", r.Header.Get("Authorization"))
+		require.Empty(t, r.Header.Get("mj-api-secret"))
+		require.Equal(t, "xinfeng.best", r.URL.Host)
+		status := 200
+		body := ""
+		switch r.URL.Path {
+		case "/v1/images/generations":
+			posts++
+			require.Equal(t, "respond-async", r.Header.Get("Prefer"))
+			idem = r.Header.Get("Idempotency-Key")
+			require.NotEmpty(t, idem)
+			var payload map[string]any
+			require.NoError(t, common.DecodeJson(r.Body, &payload))
+			require.Equal(t, "Midjourney v9", payload["model"])
+			require.Equal(t, "blue sky --hd", payload["prompt"])
+			require.Equal(t, float64(1), payload["n"])
+			if lost {
+				return nil, io.ErrUnexpectedEOF
+			}
+			status, body = 202, `{"id":"img_12345","status":"queued"}`
+		case "/v1/images/tasks":
+			require.Equal(t, idem, r.URL.Query().Get("idempotency_key"))
+			body = `{"id":"img_12345","status":"succeeded"}`
+		case "/v1/images/tasks/img_12345":
+			body = `{"id":"img_12345","status":"succeeded"}`
+		case "/v1/images/tasks/img_12345/result":
+			body = `{"data":[{"url":"https://example.com/1"},{"url":"https://example.com/2"},{"url":"https://example.com/3"},{"url":"https://example.com/4"}],"mj":{"task_id":"original","buttons":[{"customId":"MJ::JOB::upsample::1::xyz"}]}}`
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: r}, nil
+	})}
+	for n := range 2 {
+		lost = n == 1
+		res, _, err := sendMidjourneyRequest(t.Context(), time.Second, http.MethodPost, XinfengBase+"/mj/submit/imagine", nil, []byte(`{"prompt":"blue sky --v 9 --hd","speedMode":"fast"}`), "fixture")
+		require.NoError(t, err)
+		require.Equal(t, 200, res.StatusCode)
+		require.Equal(t, 1, res.Response.Code)
+		if lost {
+			require.Equal(t, idem, res.Response.Result)
+		}
+		task, err := FetchXinfengTask(t.Context(), "fixture", res.Response.Result)
+		require.NoError(t, err)
+		require.Equal(t, "SUCCESS", task.Status)
+		require.Len(t, task.ImageUrls, 4)
+		require.Equal(t, "https://example.com/3", task.ImageUrls[2])
+		require.Equal(t, n+1, posts)
+	}
+	for _, raw := range []string{`{}`, `{"v9":[0],"default":[1],"hd":[]}`, `{"v9":[1,1],"hd":[],"default":[]}`, `{"v9":[],"default":[],"hd":[],"typo":[2]}`} {
+		_, err := ParseMidjourneyRoutes(raw)
+		require.Error(t, err)
+	}
+}

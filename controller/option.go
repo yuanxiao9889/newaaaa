@@ -188,6 +188,10 @@ func UpdateOption(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(option.Key), service.RegistrationRiskKey) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	switch option.Value.(type) {
 	case bool:
 		option.Value = common.Interface2String(option.Value.(bool))
@@ -199,6 +203,11 @@ func UpdateOption(c *gin.Context) {
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
 	switch option.Key {
+	case service.MidjourneyRoutingKey:
+		if _, err := service.ParseMidjourneyRoutes(option.Value.(string)); err != nil {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
 	case "QuotaForInviter", "QuotaForInvitee":
 		if isPositiveOptionValue(option.Value.(string)) && !operation_setting.IsPaymentComplianceConfirmed() {
 			common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")

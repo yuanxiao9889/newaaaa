@@ -60,10 +60,13 @@ test('video dubbing reserves measured reference seconds and settles measured aud
   const previous = globalThis.utils;
   t.after(() => { if (previous === undefined) delete globalThis.utils; else globalThis.utils = previous; });
   globalThis.utils = {
+    uuid: () => '34b73c04-e855-435f-bdc9-4fe124f409ad',
     hmacSHA256: sign, base64: value => Buffer.from(value).toString('base64'),
     fetch({ url, method, headers }) {
       probes++;
-      assert.equal(url, 'http://seed-audio-reference-meter:8040/v1/durations');
+      assert.equal(url, 'http://seed-audio-reference-meter-v2:8040/v1/durations');
+      assert.equal(headers['X-Meter-Trace'], globalThis.utils.uuid());
+      assert.equal(headers.Authorization, undefined);
       assert.equal(method, 'GET');
       const payload = headers['X-Meter-Media-0'];
       assert.deepEqual(JSON.parse(Buffer.from(payload, 'base64')), [video]);
@@ -95,8 +98,15 @@ test('video dubbing reserves measured reference seconds and settles measured aud
   for (const [code, ms] of [[422, 5000], [200, null], [200, 0], [200, 3600001]]) {
     status = code;
     milliseconds = ms;
-    assert.throws(() => plugin.buildSubmitRequest({ ...ctx, requestBody: { ...dub, video_urls: [video] } }), /Could not measure/);
+    assert.throws(() => plugin.buildSubmitRequest({ ...ctx, requestBody: { ...dub, video_urls: [video] } }), /Invalid parameter: .*未提交生成，未扣费/);
   }
+  const input = { ...ctx, requestBody: { ...dub, video_urls: [video] } };
+  globalThis.utils.fetch = () => ({status: 422, body: {error: 'deadline'}});
+  assert.throws(() => plugin.buildSubmitRequest(input), /耗时过长.*检测编号/);
+  globalThis.utils.fetch = () => { throw Error('timed out https://private.example/?token=secret'); };
+  assert.throws(() => plugin.buildSubmitRequest(input), err =>
+    err.message.includes('未提交生成，未扣费') && !/timed out|secret|private/.test(err.message));
+  assert.deepEqual(plugin.buildSubmitRequest({...ctx, requestBody: reading}).body, reading);
 });
 
 test('TokenMei maps voice and references and uses a single downloadable result for both receipt and lookup', () => {

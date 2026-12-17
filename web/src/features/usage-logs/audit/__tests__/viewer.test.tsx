@@ -843,6 +843,67 @@ const channelAlert = {
   },
 }
 
+it('shows a signup burst as a warning and marks only the displayed event read', async () => {
+  useAuthStore.getState().auth.setUser({ id: 12, username: 'admin', role: 100 })
+  const alert = {
+    ...channelAlert,
+    event_id: 'signup-event',
+    action: 'registration.burst',
+    other: {
+      op: {
+        action: 'registration.burst',
+        params: {
+          user_id: 87,
+          rule: 'same_source',
+          same_source: 4,
+          threshold: 3,
+          sources: 2,
+          same_domain: 2,
+        },
+      },
+    },
+  }
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: { items: [alert], total: 1 } },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <AuditLogs />
+    </QueryClientProvider>
+  )
+  await userEvent.click(
+    screen.getByRole('tab', { name: /Administrator alerts/ })
+  )
+  const rows = await screen.findAllByRole('row')
+  const row = rows.find((item) =>
+    item.textContent?.includes('Same source in 10 minutes')
+  )
+  expect(row).toHaveTextContent('4 / 3')
+  expect(row).toHaveTextContent('User ID 87')
+  expect(row).not.toHaveTextContent('Disabled')
+  await waitFor(() =>
+    expect(useNotificationStore.getState().adminReadIds[12]).toContain(
+      'signup-event'
+    )
+  )
+  await userEvent.click(screen.getByRole('combobox', { name: 'Alert rule' }))
+  await userEvent.click(
+    await screen.findByRole('option', { name: 'Registration risk' })
+  )
+  await waitFor(() =>
+    expect(api.get).toHaveBeenCalledWith('/api/audit', {
+      params: expect.objectContaining({
+        category: 'system',
+        action: 'registration.burst',
+      }),
+    })
+  )
+  client.clear()
+})
+
 it('viewing administrator alerts clears the unread count automatically for this account', async () => {
   useAuthStore.getState().auth.setUser({ id: 12, username: 'admin', role: 100 })
   const alert = channelAlert

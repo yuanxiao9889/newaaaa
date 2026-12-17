@@ -436,6 +436,56 @@ func setupAsyncImageWorkerTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+func TestVideoPollStatusControlsEligibility(t *testing.T) {
+	db := setupAsyncImageWorkerTestDB(t)
+	var version string
+	versionSQL := "SELECT VERSION()"
+	if db.Dialector.Name() == "sqlite" {
+		versionSQL = "SELECT sqlite_version()"
+	}
+	require.NoError(t, db.Raw(versionSQL).Scan(&version).Error)
+	t.Logf("%s %s", db.Dialector.Name(), version)
+	for _, task := range []model.Task{
+		{TaskID: "complete", Status: model.TaskStatusSuccess, Progress: "70%", SubmitTime: 1},
+		{TaskID: "failed", Status: model.TaskStatusFailure, Progress: "0%", SubmitTime: 1},
+	} {
+		require.NoError(t, db.Create(&task).Error)
+	}
+	require.False(t, model.HasUnfinishedSyncTasks())
+	stuck := &model.Task{TaskID: "stuck", Status: model.TaskStatusInProgress, Progress: "100%", SubmitTime: 1}
+	require.NoError(t, db.Create(stuck).Error)
+	require.True(t, model.HasUnfinishedSyncTasks())
+	ready := model.GetAllUnFinishSyncTasks(10)
+	require.Len(t, ready, 1)
+	require.Equal(t, stuck.ID, ready[0].ID)
+	require.Equal(t, 99, ready[0].ToOpenAIVideo().Progress)
+	require.Equal(t, "100%", ready[0].Progress)
+	expired := model.GetTimedOutUnfinishedTasks(2, 10)
+	require.Len(t, expired, 1)
+	require.Equal(t, stuck.ID, expired[0].ID)
+	previousCutoff := constant.TaskPollReviewThroughID
+	t.Cleanup(func() { constant.TaskPollReviewThroughID = previousCutoff })
+	constant.TaskPollReviewThroughID = stuck.ID
+	require.True(t, stuck.AwaitingPollReview())
+	require.False(t, model.HasUnfinishedSyncTasks())
+	require.Empty(t, model.GetTimedOutUnfinishedTasks(2, 10))
+	require.Empty(t, model.GetAllUnFinishSyncTasks(10))
+	postRollout := &model.Task{TaskID: "new", Status: model.TaskStatusInProgress, Progress: "100%", SubmitTime: 1}
+	require.NoError(t, db.Create(postRollout).Error)
+	require.False(t, postRollout.AwaitingPollReview())
+	require.True(t, model.HasUnfinishedSyncTasks())
+	eligible := model.GetTimedOutUnfinishedTasks(2, 10)
+	require.Len(t, eligible, 1)
+	require.Equal(t, postRollout.ID, eligible[0].ID)
+	require.NoError(t, db.Model(postRollout).Update("status", model.TaskStatusSuccess).Error)
+	require.NoError(t, db.Model(stuck).Update("progress", "90%").Error)
+	require.True(t, model.HasUnfinishedSyncTasks())
+	require.NoError(t, db.Model(stuck).Update("status", model.TaskStatusSuccess).Error)
+	require.False(t, model.HasUnfinishedSyncTasks())
+	require.Empty(t, model.GetAllUnFinishSyncTasks(10))
+	require.Empty(t, model.GetTimedOutUnfinishedTasks(2, 10))
+}
+
 func TestImageTokenReservation(t *testing.T) {
 	settings := config.GlobalConfig.ExportAllConfigs()
 	ratios, prices := ratio_setting.ModelRatio2JSONString(), ratio_setting.ModelPrice2JSONString()

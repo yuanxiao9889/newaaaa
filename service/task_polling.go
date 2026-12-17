@@ -567,7 +567,7 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 		task.StartTime = lo.If(responseItem.StartTime != 0, responseItem.StartTime).Else(task.StartTime)
 		task.FinishTime = lo.If(responseItem.FinishTime != 0, responseItem.FinishTime).Else(task.FinishTime)
 		if responseItem.TaskInfo.Progress != "" {
-			task.Progress = responseItem.TaskInfo.Progress
+			task.Progress = task.Status.PollProgress(responseItem.TaskInfo.Progress)
 		}
 		if responseItem.TaskInfo.Reason != "" || task.Status == model.TaskStatusFailure {
 			logger.LogInfo(ctx, common.LogText("%s failed: %s", task.TaskID, task.FailReason))
@@ -877,7 +877,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		shouldFinalizeBilling = true
 	}
 	if taskResult.Progress != "" {
-		task.Progress = taskResult.Progress
+		task.Progress = task.Status.PollProgress(taskResult.Progress)
 	}
 
 	isDone := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure

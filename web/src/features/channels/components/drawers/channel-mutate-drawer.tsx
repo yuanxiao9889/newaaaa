@@ -2341,16 +2341,19 @@ export function ChannelMutateDrawer({
           </FormItem>
         )}
       />
-      {formValues.auto_switch_enabled && (
-        <ChannelAutoSwitchStatus
-          channelId={channelId}
-          open={open}
-          savedEnabled={
-            parseSettingsRecord(channelData?.data?.settings)
-              .auto_switch_enabled === true
-          }
-        />
-      )}
+      {/* MJ retries are scoped to a task and do not use global channel cooldowns. */}
+      {formValues.auto_switch_enabled &&
+        currentType !== 2 &&
+        currentType !== 5 && (
+          <ChannelAutoSwitchStatus
+            channelId={channelId}
+            open={open}
+            savedEnabled={
+              parseSettingsRecord(channelData?.data?.settings)
+                .auto_switch_enabled === true
+            }
+          />
+        )}
     </div>
   )
 

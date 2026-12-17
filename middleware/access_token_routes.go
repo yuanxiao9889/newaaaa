@@ -161,8 +161,11 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/subscription/admin/user_subscriptions/:id":          accessTokenScopeRule("billing:write"),
 
 	// router/api-router.go: /api/option
-	"GET /api/option/":                                           accessTokenScopeRule("option:read"),
-	"GET /api/option/request_policy":                             accessTokenScopeRule("option:read"),
+	"GET /api/option/":               accessTokenScopeRule("option:read"),
+	"GET /api/option/request_policy": accessTokenScopeRule("option:read"),
+	// This page combines privileged audit records with system configuration.
+	"GET /api/option/registration-risk":                          accessTokenSessionRule,
+	"PUT /api/option/registration-risk":                          accessTokenSessionRule,
 	"PATCH /api/option/request_policy":                           accessTokenScopeRule("option:write"),
 	"PUT /api/option/":                                           accessTokenScopeRule("option:write"),
 	"PUT /api/option/passkey/domains":                            accessTokenScopeRule("option:write"),

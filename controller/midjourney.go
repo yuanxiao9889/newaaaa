@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,7 +56,7 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 
 	logger.LogInfo(ctx, common.LogText("unfinished tasks found: %v", len(tasks)))
 	taskChannelM := make(map[int][]string)
-	taskM := make(map[string]*model.Midjourney)
+	taskM := make(map[int]map[string]*model.Midjourney)
 	nullTaskIds := make([]int, 0)
 	for _, task := range tasks {
 		if task.MjId == "" {
@@ -63,8 +64,19 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 			nullTaskIds = append(nullTaskIds, task.Id)
 			continue
 		}
-		taskM[task.MjId] = task
-		taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], task.MjId)
+		if task.Status == model.MidjourneyRetrying && time.Since(time.UnixMilli(task.StartTime)) < 2*time.Minute {
+			continue
+		}
+		id, err := task.UpstreamID()
+		if err != nil {
+			pollErrors = append(pollErrors, fmt.Errorf("resolve Midjourney task %d: %w", task.Id, err))
+			continue
+		}
+		if taskM[task.ChannelId] == nil {
+			taskM[task.ChannelId] = make(map[string]*model.Midjourney)
+		}
+		taskM[task.ChannelId][id] = task
+		taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], id)
 	}
 	if len(nullTaskIds) > 0 {
 		summary.NullTasksFailed = len(nullTaskIds)
@@ -118,21 +130,31 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 		summary.TasksFetched += len(responseItems)
 
 		for _, responseItem := range responseItems {
-			task := taskM[responseItem.MjId]
+			task := taskM[channelId][responseItem.MjId]
 			if task == nil || task.ChannelId != channelId {
 				logger.LogWarn(ctx, common.LogText("Midjourney task response ignored: unknown mj_id=%s", responseItem.MjId))
 				continue
 			}
 
+			responseItem.MjId = task.MjId
+			if strings.TrimRight(midjourneyChannel.GetBaseURL(), "/") == service.XinfengBase {
+				responseItem.Action = task.Action
+				responseItem.SubmitTime = task.SubmitTime
+				responseItem.StartTime = task.StartTime
+			}
 			// Elapsed wall time does not prove upstream failure. A query outage
 			// must not cause a refund for a task that can still finish upstream.
 			if responseItem.Status == "SUCCESS" || responseItem.Status == "FAILURE" {
 				responseItem.Progress = "100%"
+			} else if responseItem.FailReason != "" {
+				// Providers sometimes attach a warning to an in-progress poll.
+				// It must not settle, refund, or trigger a second generation.
+				responseItem.FailReason = ""
 			}
 			if !checkMjTaskNeedUpdate(task, responseItem) {
 				continue
 			}
-			preStatus := task.Status
+			source := *task
 			task.Code = 1
 			task.Progress = responseItem.Progress
 			task.PromptEn = responseItem.PromptEn
@@ -167,21 +189,14 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 				task.VideoUrls = "" // 空值时清空字段
 			}
 
-			shouldReturnQuota := false
-			if (task.Progress != "100%" && responseItem.FailReason != "") || (task.Progress == "100%" && task.Status == "FAILURE") {
-				logger.LogInfo(ctx, common.LogText("%s failed: %s", task.MjId, task.FailReason))
-				task.Progress = "100%"
-				if task.Quota != 0 {
-					shouldReturnQuota = true
-				}
-			}
-			asyncTask, asyncTaskExists, won, err := syncMidjourneyAsyncTask(ctx, task, preStatus, responseItem)
+			asyncTask, asyncTaskExists, won, err := syncMidjourneyAsyncTask(ctx, task, &source, responseItem)
 			if err != nil {
 				logger.LogError(ctx, common.LogText("UpdateMidjourneyTask task error: %s", err.Error()))
 				pollErrors = append(pollErrors, fmt.Errorf("save Midjourney task %s: %w", task.MjId, err))
 			} else if won {
 				summary.TasksUpdated++
-				if shouldReturnQuota {
+				if task.Status == "FAILURE" && task.Quota != 0 {
+					logger.LogInfo(ctx, common.LogText("%s failed: %s", task.MjId, task.FailReason))
 					if asyncTask != nil {
 						if err := service.RefundTaskQuota(ctx, asyncTask, "构图失败"); err != nil {
 							logger.LogError(ctx, fmt.Sprintf("refund Midjourney async task %s failed: %v", asyncTask.TaskID, err))
@@ -200,11 +215,135 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 	return summary, errors.Join(pollErrors...)
 }
 
+// retryMidjourneyFailure is called only after a terminal failure. The claim
+// protects against overlapping pollers and survives a process restart. An
+// abandoned claim may finalize the old failure but never replay an unknown POST.
+func retryMidjourneyFailure(ctx context.Context, mj, source *model.Midjourney, task *model.Task) (bool, error) {
+	retry := task.PrivateData.MidjourneyRetry
+	if retry == nil || len(retry.Body) == 0 || len(retry.Tried) == 0 || retry.Tried[len(retry.Tried)-1] != source.ChannelId ||
+		task.Status == model.TaskStatusFailure || task.Status == model.TaskStatusSuccess ||
+		task.PrivateData.BillingState == service.TaskBillingStateRefunded || task.PrivateData.BillingState == service.TaskBillingStateSettled ||
+		service.MidjourneyPolicyDenied(mj.FailReason) || mj.ImageUrl != "" || mj.VideoUrl != "" || mj.VideoUrls != "" {
+		return false, nil
+	}
+
+	// Reconstruct only routing state. The initial reservation remains the
+	// sole billing owner for every round, including a return to channel A.
+	dispatchCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dispatchCtx, http.MethodPost, retry.Path, nil)
+	if err != nil {
+		return false, err
+	}
+	c := &gin.Context{Request: req}
+	service.SetMidjourneyPromptRoute(c, mj.Prompt)
+	if retry.HD {
+		c.Set("mj_hd", true)
+	}
+	c.Set("mj_independent", true)
+	service.GetChannelConstraints(c).Filters = retry.Filters
+	media := task.PrivateData.MediaRetry
+	service.BindMediaRetry(c, media)
+	start := time.UnixMilli(retry.StartedAtMS)
+	if retry.StartedAtMS == 0 {
+		start = time.Unix(task.SubmitTime, 0)
+	}
+	cycle := service.MidjourneyRetryCycle(media, start)
+	cycle.Start = retry.CycleStart
+	for _, id := range retry.Tried {
+		cycle.History = append(cycle.History, strconv.Itoa(id))
+	}
+	if media != nil {
+		media.RecordFailure(source.ChannelId, "", mj.FailReason)
+	}
+	remaining := func() bool {
+		return dispatchCtx.Err() == nil && cycle.Budget.Remaining(common.RetryTimes+1-len(retry.Tried), len(retry.Tried), time.Now()) > 0
+	}
+	for remaining() {
+		ch, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
+			Ctx: c, TokenGroup: task.Group, ModelName: task.Properties.OriginModelName, RequestPath: retry.Path, Cycle: &cycle,
+		})
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			return false, err
+		}
+		if ch == nil || !remaining() {
+			break
+		}
+		if ch.Status != common.ChannelStatusEnabled || (ch.Type != constant.ChannelTypeMidjourney && ch.Type != constant.ChannelTypeMidjourneyPlus) {
+			service.GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterChannelIdentity, ExcludedChannelIDs: []int{ch.Id}})
+			continue
+		}
+		if source.Status != model.MidjourneyRetrying {
+			won, err := source.ClaimRetry(ctx, time.Now().UnixMilli())
+			if err != nil || !won {
+				return false, err
+			}
+			source.Status = model.MidjourneyRetrying
+		}
+		c.Set("channel_id", ch.Id)
+		service.AppendUsedChannel(c, ch.Id)
+		if !remaining() || service.BeginMediaRetryDispatch(c) != nil {
+			break
+		}
+		retry.Tried = append(retry.Tried, ch.Id)
+		retry.CycleStart = cycle.Start
+		cycle.History = append(cycle.History, strconv.Itoa(ch.Id))
+		resp, err := service.ResubmitMidjourney(dispatchCtx, ch, retry)
+		if err != nil || resp == nil {
+			// The provider may have accepted the task. Never try a third POST.
+			break
+		}
+		result := resp.Response
+		if result.UpstreamQuotaExhausted || result.RetryableRejection {
+			if media != nil {
+				media.RecordFailure(ch.Id, "", result.Description)
+			}
+			continue
+		}
+		properties, _ := result.Properties.(map[string]any)
+		if resp.StatusCode != http.StatusOK || result.Result == "" ||
+			(result.Code != 1 && result.Code != 21 && result.Code != 22) || properties["status"] == "FAILURE" {
+			break
+		}
+
+		// Keep the initial accounting channel on Task for settlement/refunds.
+		// The MJ row owns execution and the stable client-visible ID.
+		*mj = model.Midjourney{
+			Id: mj.Id, UserId: mj.UserId, MjId: mj.MjId, Action: mj.Action, Prompt: mj.Prompt,
+			Quota: mj.Quota, TokenId: mj.TokenId, BillingChannelId: mj.GetBillingChannelId(),
+			ChannelId: ch.Id, Code: result.Code, Description: result.Description,
+			Status: "SUBMITTED", Progress: "0%", SubmitTime: max(time.Now().UnixMilli(), source.SubmitTime+1),
+		}
+		task.PrivateData.UpstreamTaskID = result.Result
+		task.PrivateData.ResultURL = ""
+		task.Status, task.Progress, task.FailReason = model.TaskStatusSubmitted, "0%", ""
+		task.StartTime, task.FinishTime = 0, 0
+		task.SetData(mj)
+		return true, nil
+	}
+	return false, nil
+}
+
 // fetchMidjourneyTasks uses bounded batches and recovers missing results through
 // the standard single-task endpoint. Stop after the first failed fallback so an
 // upstream outage cannot turn one batch into hundreds of timed-out requests.
 func fetchMidjourneyTasks(ctx context.Context, channel *model.Channel, taskIDs []string) ([]dto.MidjourneyDto, error) {
 	var results []dto.MidjourneyDto
+	if strings.TrimRight(channel.GetBaseURL(), "/") == service.XinfengBase {
+		var errs []error
+		for _, id := range taskIDs {
+			if ctx.Err() != nil {
+				return results, errors.Join(ctx.Err(), errors.Join(errs...))
+			}
+			item, err := service.FetchXinfengTask(ctx, channel.Key, id)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			results = append(results, item)
+		}
+		return results, errors.Join(errs...)
+	}
 	for len(taskIDs) > 0 {
 		batch := taskIDs[:min(len(taskIDs), 100)]
 		taskIDs = taskIDs[len(batch):]
@@ -342,7 +481,7 @@ func checkMjTaskNeedUpdate(oldTask *model.Midjourney, newTask dto.MidjourneyDto)
 	return false
 }
 
-func syncMidjourneyAsyncTask(ctx context.Context, mjTask *model.Midjourney, preStatus string, responseItem dto.MidjourneyDto) (*model.Task, bool, bool, error) {
+func syncMidjourneyAsyncTask(ctx context.Context, mjTask, source *model.Midjourney, responseItem dto.MidjourneyDto) (*model.Task, bool, bool, error) {
 	asyncTask, exists, err := model.GetByTaskId(mjTask.UserId, mjTask.MjId)
 	if err != nil {
 		return nil, true, false, err
@@ -355,13 +494,35 @@ func syncMidjourneyAsyncTask(ctx context.Context, mjTask *model.Midjourney, preS
 	}
 	var changedTask *model.Task
 	var preAsyncStatus model.TaskStatus
+	resubmitted := false
 	if exists {
 		preAsyncStatus = asyncTask.Status
-		if service.ApplyMidjourneyUpdateToAsyncTask(asyncTask, responseItem) {
+		if asyncTask.PrivateData.MidjourneyRetry != nil {
+			// Keep the local attempt timestamp stable across provider progress
+			// updates so stale polls cannot overwrite a later attempt.
+			mjTask.SubmitTime = source.SubmitTime
+		}
+		if responseItem.Status == "FAILURE" && source.Status != model.MidjourneyRetrying {
+			resubmitted, err = retryMidjourneyFailure(ctx, mjTask, source, asyncTask)
+			if err != nil {
+				return nil, true, false, err
+			}
+			if source.Status == model.MidjourneyRetrying {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+			}
+		}
+		// The failed response belongs to the previous channel. A replacement
+		// has already reset the async task to submitted.
+		if resubmitted || service.ApplyMidjourneyUpdateToAsyncTask(asyncTask, responseItem) {
 			changedTask = asyncTask
 		}
 	}
-	won, err := mjTask.UpdateWithAsyncTask(ctx, preStatus, changedTask, preAsyncStatus)
+	won, err := mjTask.UpdateWithAsyncTask(ctx, source, changedTask, preAsyncStatus)
+	if err == nil && !won && resubmitted {
+		err = errors.New("lost Midjourney retry claim after submission")
+	}
 	return asyncTask, exists, won, err
 }
 

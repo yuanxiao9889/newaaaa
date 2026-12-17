@@ -3,6 +3,18 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 export type PolicyConfig = {
   options: Record<string, string>
+  text_stream_stats?: TextStreamStats
+}
+export type TextStreamStats = {
+  total: number
+  completed: number
+  canceled_before_data: number
+  disconnected_after_data: number
+  failed: number
+  retried: number
+  recovered: number
+  avg_first_data_ms: number
+  first_data_samples: number
 }
 export type PolicyDecision = { action: string; reason: string; source: string }
 export type PolicyEvent = {

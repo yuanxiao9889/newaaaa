@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,7 @@ func GetBridgeManagement(c *gin.Context) {
 		"fields": model.TransferPolicyFields(), "history": snapshot.History, "last_check": last, "runtime": runtime,
 		"reference_storage":   service.ReferenceUploads.DirectStatus(),
 		"client_observations": service.TransferObservations.Snapshot(),
+		"bridge_traffic":      service.CurrentBridgeTraffic(),
 		"supported": gin.H{"request_recovery": true, "download_routing": true,
 			"direct_reference_upload": service.ReferenceUploads.DirectEnabled(),
 			"download_tickets":        bridgeTicketsConfigured(), "bridge_storage": runtime.Available,
@@ -135,7 +137,8 @@ func TransferCapabilities(c *gin.Context) {
 		"protocol_version": 1, "minimum_client_protocol": 1, "relay_id": "oopii",
 		"admission_user_id": c.GetInt("id"),
 		"policy_version":    snapshot.Version, "expires_at": time.Now().Add(5 * time.Minute).Unix(),
-		"request_recovery": true, "download_tickets": bridgeTicketsConfigured(), "policy": snapshot.Policy,
+		"canvas_soft_cache_version": service.CanvasSoftCacheVersion(),
+		"agent_text_recovery":       agentCapabilities(), "request_recovery": true, "download_tickets": bridgeTicketsConfigured(), "policy": snapshot.Policy,
 		"recovery_limits": gin.H{
 			"response_max_bytes":           model.TransferResponseLimit,
 			"response_retention_seconds":   int64(model.TransferResponseRetention.Seconds()),
@@ -143,6 +146,7 @@ func TransferCapabilities(c *gin.Context) {
 			"automatic_unknown_redispatch": false,
 			"domestic_asset_pins":          len(service.DomesticTaskKey()) == 32,
 		},
+		"bridge_file_level":           service.CurrentBridgeTraffic().Level,
 		"relay_direct_upload":         service.ReferenceUploads.DirectEnabled(),
 		"resumable_reference_uploads": service.ReferenceUploads != nil,
 	})
@@ -154,13 +158,21 @@ func GetTransferRequest(c *gin.Context) {
 		c.JSON(400, gin.H{"error": gin.H{"code": "transfer_invalid_request_id"}})
 		return
 	}
+	c.Header("Cache-Control", "private, no-store")
+	poll, retry := service.BeginReceiptPoll(c.GetInt("id"), key)
+	if retry > 0 {
+		c.Header("Retry-After", strconv.Itoa(retry))
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"code": "transfer_receipt_throttled"}})
+		return
+	}
 	record, err := model.FindTransferRequest(c.GetInt("id"), key)
 	if err != nil {
+		poll.Finish(false)
 		c.JSON(503, gin.H{"error": gin.H{"code": "transfer_registration_unavailable"}})
 		return
 	}
-	c.Header("Cache-Control", "private, no-store")
 	if record == nil {
+		poll.Finish(true)
 		// This is an authenticated primary-database answer, never a 404 inferred
 		// from a legacy server, replica, unsupported route or network error.
 		c.JSON(200, gin.H{"protocol_version": 1, "state": "not_registered", "request_id": key})
@@ -177,6 +189,7 @@ func GetTransferRequest(c *gin.Context) {
 		(state == "succeeded" || state == "failed") {
 		state = "expired"
 	}
+	poll.Finish(state == "unknown" || state == "expired")
 	reply := gin.H{"protocol_version": 1, "state": state, "request_id": key, "execution_id": record.ExecutionID}
 	if (state == "succeeded" || state == "failed") && len(record.ResponseBody) > 0 {
 		var headers map[string]string

@@ -138,7 +138,7 @@ func Distribute() func(c *gin.Context) {
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
 		c.Next()
-		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
+		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest && !common.GetContextKeyBool(c, constant.ContextKeyTextStreamFailed) {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}
@@ -451,6 +451,10 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 				}
 			}
 			modelRequest.Model = midjourneyModel
+			if service.IndependentMidjourneyRequest(relayMode, &midjourneyRequest) {
+				c.Set("mj_independent", true)
+				service.SetMidjourneyPromptRoute(c, midjourneyRequest.Prompt)
+			}
 		}
 		c.Set("relay_mode", relayMode)
 	} else if strings.Contains(c.Request.URL.Path, "/v1/videos/") && strings.HasSuffix(c.Request.URL.Path, "/remix") {

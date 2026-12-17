@@ -88,6 +88,7 @@ func GetStatus(c *gin.Context) {
 		"demo_site_enabled":             operation_setting.DemoSiteEnabled,
 		"self_use_mode_enabled":         operation_setting.SelfUseModeEnabled,
 		"register_enabled":              common.RegisterEnabled,
+		"canvas_registration_enabled":   canvasRegistrationAvailable(),
 		"password_login_enabled":        common.PasswordLoginEnabled,
 		"password_register_enabled":     common.PasswordRegisterEnabled,
 		"default_use_auto_group":        setting.DefaultUseAutoGroup,
@@ -217,7 +218,11 @@ func GetHomePageContent(c *gin.Context) {
 }
 
 func SendEmailVerification(c *gin.Context) {
-	email, err := service.ValidateAccountEmail(c.Query("email"))
+	sendRegistrationCode(c, c.Query("email"))
+}
+
+func sendRegistrationCode(c *gin.Context, address string) {
+	email, err := service.ValidateAccountEmail(address)
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return

@@ -1184,9 +1184,6 @@ func BatchSetChannelAutoSwitch(ids []int, enabled bool, minutes, attempts *int) 
 				return common.NewMessage("Channel #{{id}} was not found", map[string]any{"id": id})
 			}
 			ch := channels[i]
-			if enabled && (ch.Type == constant.ChannelTypeMidjourney || ch.Type == constant.ChannelTypeMidjourneyPlus) {
-				return common.NewMessage("Channel #{{id}} does not support automatic switching", map[string]any{"id": id})
-			}
 			settings := make(map[string]json.RawMessage)
 			if ch.OtherSettings != "" {
 				if err := common.UnmarshalJsonStr(ch.OtherSettings, &settings); err != nil || settings == nil {

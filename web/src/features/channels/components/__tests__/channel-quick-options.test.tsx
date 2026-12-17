@@ -117,18 +117,38 @@ beforeEach(() => {
 
 describe('automatic switching quick option', () => {
   test.each([2, 5])(
-    'is hidden for legacy Midjourney channel type %s',
-    (channelType) => {
+    'saves task retry limits for Midjourney channel type %s',
+    async (channelType) => {
+      const user = userEvent.setup()
+      const saved: ChannelFormValues[] = []
       render(
         <QuickOptionsHarness
           channelType={channelType}
-          values={{ auto_switch_enabled: true }}
+          layout={channelType === 2 ? 'stacked' : 'inline'}
           confirm={() => Promise.resolve(true)}
+          onSave={(values) => saved.push(values)}
         />
       )
-      expect(
-        screen.queryByRole('switch', { name: 'Automatic switching' })
-      ).not.toBeInTheDocument()
+      await user.click(
+        screen.getByRole('switch', { name: 'Automatic switching' })
+      )
+      const minutes = screen.getByRole('spinbutton', {
+        name: 'Retry window (minutes)',
+      })
+      const attempts = screen.getByRole('spinbutton', {
+        name: 'Total attempts',
+      })
+      await user.clear(minutes)
+      await user.type(minutes, '2')
+      await user.clear(attempts)
+      await user.type(attempts, '4')
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(saved).toHaveLength(1))
+      expect(saved[0]).toMatchObject({
+        auto_switch_enabled: true,
+        auto_switch_retry_window_minutes: 2,
+        auto_switch_max_attempts: 4,
+      })
     }
   )
 

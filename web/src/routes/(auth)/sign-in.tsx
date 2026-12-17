@@ -26,6 +26,11 @@ import { useAuthStore } from '@/stores/auth-store'
 
 const searchSchema = z.object({
   redirect: z.string().optional(),
+  canvas: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional()
+    .catch(undefined),
 })
 
 export const Route = createFileRoute('/(auth)/sign-in')({
@@ -39,7 +44,7 @@ export const Route = createFileRoute('/(auth)/sign-in')({
     const { auth } = useAuthStore.getState()
 
     // 如果已经有用户信息，说明已登录
-    if (auth.user) {
+    if (auth.user && !search.canvas) {
       const target =
         sanitizeAuthRedirect(search?.redirect, window.location.origin) ??
         '/dashboard'

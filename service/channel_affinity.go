@@ -43,6 +43,8 @@ var (
 )
 
 type channelAffinityMeta struct {
+	CanvasPrefix   [32]byte
+	CanvasKind     string
 	CacheKey       string
 	TTLSeconds     int
 	RuleName       string
@@ -72,12 +74,13 @@ const (
 )
 
 type ChannelAffinityCacheStats struct {
-	Enabled       bool           `json:"enabled"`
-	Total         int            `json:"total"`
-	Unknown       int            `json:"unknown"`
-	ByRuleName    map[string]int `json:"by_rule_name"`
-	CacheCapacity int            `json:"cache_capacity"`
-	CacheAlgo     string         `json:"cache_algo"`
+	Canvas        []CanvasCacheSample `json:"canvas,omitempty"`
+	Enabled       bool                `json:"enabled"`
+	Total         int                 `json:"total"`
+	Unknown       int                 `json:"unknown"`
+	ByRuleName    map[string]int      `json:"by_rule_name"`
+	CacheCapacity int                 `json:"cache_capacity"`
+	CacheAlgo     string              `json:"cache_algo"`
 }
 
 func getChannelAffinityCache() *cachex.HybridCache[int] {
@@ -138,6 +141,7 @@ func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
 		ruleByName[name] = r
 	}
 
+	ruleByName[canvasRule.Name] = canvasRule
 	byRuleName := make(map[string]int, len(ruleByName))
 	for name := range ruleByName {
 		byRuleName[name] = 0
@@ -192,6 +196,7 @@ func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
 		Total:         total,
 		Unknown:       unknown,
 		ByRuleName:    byRuleName,
+		Canvas:        canvasStats.snapshot(),
 		CacheCapacity: mainCap,
 		CacheAlgo:     mainAlgo,
 	}
@@ -224,6 +229,9 @@ func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
 	}
 
 	var matchedRule *operation_setting.ChannelAffinityRule
+	if ruleName == canvasRule.Name {
+		matchedRule = &canvasRule
+	}
 	for i := range setting.Rules {
 		r := &setting.Rules[i]
 		if strings.TrimSpace(r.Name) != ruleName {
@@ -562,7 +570,8 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		userAgent = c.Request.UserAgent()
 	}
 
-	for _, rule := range setting.Rules {
+	rules, kind, hint := canvasRules(c, modelName, path, setting.Rules)
+	for _, rule := range rules {
 		if !matchAnyRegexCached(rule.ModelRegex, modelName) {
 			continue
 		}
@@ -575,7 +584,11 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		var affinityValue string
 		var usedSource operation_setting.ChannelAffinityKeySource
 		for _, src := range rule.KeySources {
-			affinityValue = extractChannelAffinityValue(c, src)
+			if src == canvasSource && hint != nil {
+				affinityValue = *hint
+			} else {
+				affinityValue = extractChannelAffinityValue(c, src)
+			}
 			if affinityValue != "" {
 				usedSource = src
 				break
@@ -588,6 +601,9 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 			continue
 		}
 
+		if kind != "" {
+			affinityValue = canvasPrincipal(c, affinityValue)
+		}
 		ttlSeconds := rule.TTLSeconds
 		if ttlSeconds <= 0 {
 			ttlSeconds = setting.DefaultTTLSeconds
@@ -597,6 +613,8 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		state.SessionMode, state.SessionModeSource = EffectiveSessionMode(setting, rule)
 		state.RuleName = rule.Name
 		setChannelAffinityContext(c, channelAffinityMeta{
+			CanvasKind:     kind,
+			CanvasPrefix:   canvasPrefixDigest(c, kind),
 			CacheKey:       cacheKeyFull,
 			TTLSeconds:     ttlSeconds,
 			RuleName:       rule.Name,
@@ -721,6 +739,12 @@ func AppendChannelAffinityAdminInfo(c *gin.Context, other *model.LogOther) {
 	if info, ok := anyInfo.(map[string]any); ok {
 		sanitized := cloneStringAnyMap(info)
 		delete(sanitized, "key_hint")
+		if meta, ok := getChannelAffinityMeta(c); ok && meta.CanvasKind != "" {
+			sanitized["canvas_kind"] = meta.CanvasKind
+			if c.GetBool("canvas_cache_cold_peer") {
+				sanitized["canvas_cache_cold_peer"] = true
+			}
+		}
 		anyInfo = sanitized
 	}
 	other.SetAdmin("channel_affinity", anyInfo)
@@ -803,6 +827,7 @@ func ObserveChannelAffinityUsageCacheFromContext(c *gin.Context, usage *dto.Usag
 	if !ok {
 		return
 	}
+	observeCanvasCache(c, usage)
 	observeChannelAffinityUsageCache(statsCtx, usage, cachedTokenRateMode)
 }
 

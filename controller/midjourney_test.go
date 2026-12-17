@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -27,7 +28,11 @@ import (
 )
 
 func TestMidjourneyQuotaFailover(t *testing.T) {
+	require.NoError(t, i18n.Init())
 	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Midjourney{}, &model.Task{}, &model.Log{}, &model.Option{})
+	require.False(t, db.Migrator().HasTable("audit_logs"), "use a dedicated test database")
+	require.NoError(t, db.Table("audit_logs").AutoMigrate(&model.AuditLog{}))
+	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable("audit_logs")) })
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
@@ -61,6 +66,13 @@ func TestMidjourneyQuotaFailover(t *testing.T) {
 
 	for index, tc := range []struct {
 		name          string
+		asyncFailure  string
+		attempts      int
+		expired       bool
+		cycleBack     bool
+		submitAgain   bool
+		asyncRefund   bool
+		deny          bool
 		response      string
 		status        int
 		globalOff     bool
@@ -79,6 +91,23 @@ func TestMidjourneyQuotaFailover(t *testing.T) {
 		wantTasks     int
 		wantCharge    bool
 	}{
+		{name: "accepted then failed switches once", asyncFailure: "Invalid parameter value: --version 9", response: `{"code":22,"result":"public"}`, wantTasks: 1, wantCharge: true},
+		{name: "short failures exhaust peers then return to first", attempts: 3, cycleBack: true, asyncFailure: "generation failed", response: `{"code":1,"result":"public"}`, wantTasks: 1, wantCharge: true, noRetry: true},
+		{name: "window expired before first poll", attempts: 3, expired: true, deny: true, asyncFailure: "generation failed", asyncRefund: true, response: `{"code":1,"result":"public"}`, wantTasks: 1, wantCharge: true},
+		{name: "attempt limit shared by both providers", attempts: 2, asyncFailure: "generation failed", asyncRefund: true, response: `{"code":1,"result":"public"}`, wantTasks: 1, wantCharge: true},
+		{name: "one provider retries queue rejection", attempts: 2, submitAgain: true, response: `{"code":23,"description":"queue full"}`, wantTasks: 1, wantCharge: true},
+		{name: "second asynchronous failure refunds once", asyncFailure: "generation failed", asyncRefund: true, response: `{"code":1,"result":"public"}`, wantTasks: 1, wantCharge: true},
+		{name: "backup rejects submission refunds once", asyncFailure: "upstream failure", fallbackQuota: true, asyncRefund: true, globalOff: true, response: `{"code":1,"result":"public"}`, wantTasks: 1, wantCharge: true},
+		{name: "moderation failure never switches", asyncFailure: "Prompt blocked by moderation", deny: true, asyncRefund: true, response: `{"code":1,"result":"public"}`, wantTasks: 1, wantCharge: true},
+		{name: "pin prevents async switch", asyncFailure: "generation failed", pinned: true, deny: true, asyncRefund: true, response: `{"code":1,"result":"public"}`, wantTasks: 1, wantCharge: true},
+		{name: "production credit rejection", status: 403, response: `{"code":4,"description":"Credit limit exhausted, balance: 0"}`, wantFallback: true, wantDisabled: true, wantTasks: 1, wantCharge: true},
+		{name: "production credit insufficient", status: 403, response: `{"code":4,"description":"Credit limit insufficient, balance: 0"}`, wantFallback: true, wantDisabled: true, wantTasks: 1, wantCharge: true},
+		{name: "structured 503 rejection", status: 503, response: `{"error":{"message":"server busy"}}`, wantFallback: true, wantTasks: 1, wantCharge: true},
+		{name: "version rejection", response: `{"code":4,"description":"Invalid parameter value: --version 9"}`, wantFallback: true, wantTasks: 1, wantCharge: true},
+		{name: "unsafe content 503", status: 503, response: `{"code":4,"description":"The generated images appear to be unsafe."}`, wantTasks: 1},
+		{name: "alternate task reference stops retry", status: 503, response: `{"code":4,"description":"service unavailable","taskId":"possibly-started"}`, wantTasks: 1},
+		{name: "queue full", response: `{"code":23,"description":"full"}`, wantFallback: true, wantTasks: 1, wantCharge: true},
+		{name: "rate limit", status: 429, response: `{"error":{"message":"rate limit"}}`, wantFallback: true, wantTasks: 1, wantCharge: true},
 		{name: "native quota switches and bills once", response: `{"code":4,"description":"quota_not_enough"}`, wantFallback: true, wantDisabled: true, wantTasks: 1, wantCharge: true},
 		{name: "nested HTTP 403 quota switches", status: 403, response: `{"error":{"code":"quota_not_enough","message":"upstream credit exhausted"}}`, wantFallback: true, wantDisabled: true, wantTasks: 1, wantCharge: true},
 		{name: "nested HTTP 200 quota switches with cache", response: `{"error":{"type":"quota_not_enough","message":"upstream credit exhausted"}}`, cache: true, wantFallback: true, wantDisabled: true, wantTasks: 1, wantCharge: true},
@@ -132,19 +161,68 @@ func TestMidjourneyQuotaFailover(t *testing.T) {
 			user := model.User{Username: fmt.Sprintf("mj_retry_%d", index), AffCode: fmt.Sprintf("mjr_%d", index), Group: "default", Quota: balance, Status: common.UserStatusEnabled}
 			require.NoError(t, db.Create(&user).Error)
 			tokenBalance := charge
+			if tc.asyncFailure != "" {
+				tokenBalance = 2 * charge
+			}
 			if tc.noBalance {
 				tokenBalance = 1
 			}
 			token := model.Token{UserId: user.Id, Name: "test", Key: fmt.Sprintf("mj-retry-token-%d", index), RemainQuota: tokenBalance, Status: common.TokenStatusEnabled, ExpiredTime: -1}
 			require.NoError(t, db.Create(&token).Error)
+			var actions, firstPolls atomic.Int32
+			bothPolling := make(chan struct{})
 			var calls [2]atomic.Int32
 			var channels [2]model.Channel
 			for provider := range 2 {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					calls[provider].Add(1)
 					assert.Equal(t, fmt.Sprintf("mj-retry-key-%d", provider), r.Header.Get("mj-api-secret"))
 					var request map[string]any
 					assert.NoError(t, common.DecodeJson(r.Body, &request))
+					if r.URL.Path == "/mj/task/list-by-condition" {
+						if provider == 0 && index == 0 {
+							// Both workers have read the same initial row before
+							// either learns of the provider failure.
+							if firstPolls.Add(1) == 2 {
+								close(bothPolling)
+							}
+							select {
+							case <-bothPolling:
+							case <-time.After(5 * time.Second):
+								t.Error("second poll never reached provider")
+							}
+						}
+						id := "public"
+						status, reason := "FAILURE", tc.asyncFailure
+						if provider == 1 {
+							id = fmt.Sprintf("fallback-%d", index)
+							if !tc.asyncRefund && !tc.cycleBack {
+								status, reason = "SUCCESS", ""
+							}
+						}
+						if tc.cycleBack && provider == 0 && calls[0].Load() > 1 {
+							id, status, reason = "replacement", "SUCCESS", ""
+						}
+						assert.Equal(t, []any{id}, request["ids"])
+						_, _ = fmt.Fprintf(w, `[{"id":%q,"status":%q,"failReason":%q}]`, id, status, reason)
+						return
+					}
+					if tc.asyncFailure != "" && r.URL.Path != "/mj/submit/imagine" {
+						expected := 1
+						actual := fmt.Sprintf("fallback-%d", index)
+						if tc.cycleBack {
+							expected, actual = 0, "replacement"
+						}
+						assert.Equal(t, expected, provider)
+						if r.URL.Path == "/mj/submit/simple-change" {
+							assert.Equal(t, actual+" u1", request["content"])
+						} else {
+							assert.Equal(t, actual, request["taskId"])
+						}
+						actions.Add(1)
+						_, _ = fmt.Fprint(w, `{"code":23,"description":"full"}`)
+						return
+					}
+					calls[provider].Add(1)
 					assert.Equal(t, "preserve-this-state", request["state"])
 					if !tc.boundTask {
 						assert.Equal(t, "a cat", request["prompt"])
@@ -159,6 +237,10 @@ func TestMidjourneyQuotaFailover(t *testing.T) {
 					}
 					w.Header().Set("Content-Type", "application/json")
 					if provider == 0 {
+						if (tc.cycleBack || tc.submitAgain) && calls[0].Load() > 1 {
+							_, _ = fmt.Fprint(w, `{"code":1,"result":"replacement"}`)
+							return
+						}
 						if tc.status != 0 {
 							w.WriteHeader(tc.status)
 						}
@@ -172,7 +254,14 @@ func TestMidjourneyQuotaFailover(t *testing.T) {
 					_, _ = fmt.Fprintf(w, `{"code":1,"description":"submitted","result":"fallback-%d"}`, index)
 				}))
 				t.Cleanup(server.Close)
-				channels[provider] = model.Channel{Name: fmt.Sprintf("mj-retry-%d-%d", index, provider), Type: constant.ChannelTypeMidjourney, Key: fmt.Sprintf("mj-retry-key-%d", provider), BaseURL: &server.URL, Status: common.ChannelStatusEnabled, AutoBan: common.GetPointer(1), Models: "mj_imagine,mj_upscale", Group: "default"}
+				channels[provider] = model.Channel{Name: fmt.Sprintf("mj-retry-%d-%d", index, provider), Type: constant.ChannelTypeMidjourney, Key: fmt.Sprintf("mj-retry-key-%d", provider), BaseURL: &server.URL, Status: common.ChannelStatusEnabled, AutoBan: common.GetPointer(1), Models: "mj_imagine,mj_fast_imagine,mj_upscale", Group: "default"}
+				channels[provider].Priority = common.GetPointer(int64(21 - provider))
+				if provider == 1 {
+					channels[provider].Name = "Yunwu Midjourney Fast"
+				}
+				if provider == 0 && tc.attempts > 0 {
+					channels[provider].OtherSettings = fmt.Sprintf(`{"auto_switch_enabled":true,"auto_switch_retry_window_minutes":2,"auto_switch_max_attempts":%d}`, tc.attempts)
+				}
 				if provider == 0 && tc.channelOff {
 					channels[provider].AutoBan = common.GetPointer(0)
 				}
@@ -205,7 +294,83 @@ func TestMidjourneyQuotaFailover(t *testing.T) {
 			c.Set("token_id", token.Id)
 			c.Set("token_key", token.Key)
 			c.Set("token_name", token.Name)
+			if index == 0 || tc.cache {
+				common.OptionMapRWMutex.Lock()
+				before := common.OptionMap
+				common.OptionMap = maps.Clone(before)
+				if common.OptionMap == nil {
+					common.OptionMap = map[string]string{}
+				}
+				common.OptionMapRWMutex.Unlock()
+				t.Cleanup(func() {
+					common.OptionMapRWMutex.Lock()
+					common.OptionMap = before
+					common.OptionMapRWMutex.Unlock()
+				})
+				save := func(raw string, want bool) {
+					data, err := common.Marshal(gin.H{"key": service.MidjourneyRoutingKey, "value": raw})
+					require.NoError(t, err)
+					rec := httptest.NewRecorder()
+					admin, _ := gin.CreateTestContext(rec)
+					admin.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(data)))
+					admin.Request.Header.Set("Content-Type", "application/json")
+					UpdateOption(admin)
+					var result struct{ Success bool }
+					require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+					require.Equal(t, want, result.Success)
+				}
+				policy := func(primary, hd int) {
+					raw := fmt.Sprintf(`{"v9":[%d],"hd":[%d,%d],"default":[%d]}`, primary, hd, primary, primary)
+					save(raw, true)
+				}
+				policy(channels[0].Id, channels[1].Id)
+				for _, routing := range []struct {
+					prompt string
+					want   int
+				}{
+					{"a cat --HD --ar 16:9", 1}, {"a cat --hd", 1}, {"a cat --hdr", 0}, {"a cat", 0},
+					{"a cat --hd --v 9", 0}, {"a cat --VERSION 9.0 --HD", 0}, {"a cat --v 9", 0},
+					{"a cat --v 9.1 --hd", 1}, {"a cat --niji 8 --hd", 1}, {"a cat --v 8.2 --hd", 1},
+				} {
+					probe, _ := gin.CreateTestContext(httptest.NewRecorder())
+					probe.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"prompt":%q,"speedMode":"fast"}`, routing.prompt)))
+					probe.Request.Header.Set("Content-Type", "application/json")
+					probe.Set("group", "default")
+					middleware.Distribute()(probe)
+					require.Equal(t, channels[routing.want].Id, probe.GetInt("channel_id"), routing.prompt)
+					common.CleanupBodyStorage(probe)
+				}
+				probe, _ := gin.CreateTestContext(httptest.NewRecorder())
+				probe.Request = httptest.NewRequest(http.MethodPost, path, nil)
+				probe.Set("mj_independent", true)
+				service.SetMidjourneyPromptRoute(probe, "a cat --v 9 --hd")
+				selectRoute := func() *model.Channel {
+					ch, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: probe, ModelName: "mj_imagine", TokenGroup: "default"})
+					require.NoError(t, err)
+					return ch
+				}
+				require.Equal(t, channels[0].Id, selectRoute().Id)
+				save(fmt.Sprintf(`{"v9":[%d],"v9_hd":[%d],"default":[],"hd":[]}`, channels[0].Id, channels[1].Id), true)
+				require.Equal(t, channels[1].Id, selectRoute().Id)
+				save(`{"v9":[0],"default":[],"hd":[]}`, false)
+				require.Equal(t, channels[1].Id, selectRoute().Id)
+				service.SetMidjourneyPromptRoute(probe, "a cat --v 9")
+				require.Equal(t, channels[0].Id, selectRoute().Id)
+				service.SetMidjourneyPromptRoute(probe, "a cat --hd")
+				require.Nil(t, selectRoute())
+				service.SetMidjourneyPromptRoute(probe, "a cat --v 9 --hd")
+				policy(channels[1].Id, channels[0].Id)
+				require.Equal(t, channels[1].Id, selectRoute().Id)
+				service.GetChannelConstraints(probe).AddFilter(dto.ChannelFilter{Kind: dto.FilterChannelIdentity, ExcludedChannelIDs: []int{channels[1].Id}})
+				require.Nil(t, selectRoute(), "V9 cannot fall through to an unsupported channel")
+				common.OptionMapRWMutex.Lock()
+				delete(common.OptionMap, service.MidjourneyRoutingKey)
+				common.OptionMapRWMutex.Unlock()
+			}
 			require.Nil(t, middleware.SetupContextForSelectedChannel(c, selected, modelName))
+			if tc.submitAgain {
+				service.GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterChannelIdentity, ExcludedChannelIDs: []int{channels[1].Id}})
+			}
 			if tc.pinned {
 				service.GetChannelConstraints(c).AddPin(dto.ChannelPin{ChannelId: selected.Id, Source: dto.PinSourceToken, Rank: dto.PinRankToken, RetryMode: dto.PinRetrySingleAttempt})
 			}
@@ -217,6 +382,9 @@ func TestMidjourneyQuotaFailover(t *testing.T) {
 			RelayMidjourney(c)
 
 			wantCalls := int32(1)
+			if tc.submitAgain {
+				wantCalls = 2
+			}
 			if tc.noBalance {
 				wantCalls = 0
 			}
@@ -246,6 +414,7 @@ func TestMidjourneyQuotaFailover(t *testing.T) {
 			var tasks []model.Midjourney
 			require.NoError(t, db.Where("user_id = ? AND id <> ?", user.Id, origin.Id).Find(&tasks).Error)
 			assert.Len(t, tasks, tc.wantTasks)
+			t.Cleanup(func() { require.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.Midjourney{}).Error) })
 			wantCharge := 0
 			if tc.wantCharge {
 				wantCharge = charge
@@ -275,6 +444,141 @@ func TestMidjourneyQuotaFailover(t *testing.T) {
 				wantLogs = 1
 			}
 			assert.Len(t, logs, wantLogs)
+			if tc.asyncFailure != "" {
+				initial := tasks[0]
+				var deadline int64
+				if tc.attempts > 0 {
+					first, ok, err := model.GetByTaskId(user.Id, initial.MjId)
+					require.NoError(t, err)
+					require.True(t, ok)
+					state := first.PrivateData.MediaRetry
+					require.NotNil(t, state)
+					require.Equal(t, 1, state.Attempts)
+					require.Equal(t, tc.attempts, state.MaxAttempts)
+					deadline = state.DeadlineMS
+					require.EqualValues(t, 120000, deadline-state.StartedAtMS)
+					if tc.expired {
+						state.DeadlineMS = time.Now().Add(-time.Second).UnixMilli()
+						state.StartedAtMS = state.DeadlineMS - 120000
+						deadline = state.DeadlineMS
+						require.NoError(t, model.UpdateTaskPrivateData(first.ID, first.PrivateData))
+					}
+				}
+				poll := func() {
+					_, err := runMidjourneyTaskUpdateOnce(context.Background(), nil)
+					require.NoError(t, err)
+				}
+				if index == 0 {
+					done := make(chan error, 2)
+					for range 2 {
+						go func() {
+							_, err := runMidjourneyTaskUpdateOnce(context.Background(), nil)
+							done <- err
+						}()
+					}
+					for range 2 {
+						require.NoError(t, <-done)
+					}
+				} else {
+					poll()
+				}
+				var updated model.Midjourney
+				require.NoError(t, db.First(&updated, initial.Id).Error)
+				require.Equal(t, "public", updated.MjId)
+				wantSubmits := int32(1)
+				if tc.deny {
+					wantSubmits = 0
+				}
+				require.Equal(t, wantSubmits, calls[1].Load())
+				if !tc.deny && !tc.fallbackQuota {
+					require.Equal(t, channels[1].Id, updated.ChannelId)
+					require.Equal(t, "SUBMITTED", updated.Status)
+					won, err := initial.ClaimRetry(context.Background(), time.Now().UnixMilli())
+					require.NoError(t, err)
+					require.False(t, won)
+					require.NoError(t, db.First(&user, user.Id).Error)
+					assert.Equal(t, balance-charge, user.Quota)
+				}
+				poll()
+				if tc.cycleBack {
+					require.NoError(t, db.First(&updated, initial.Id).Error)
+					require.Equal(t, channels[0].Id, updated.ChannelId)
+					require.Equal(t, "SUBMITTED", updated.Status)
+					initial.Status = updated.Status
+					won, err := initial.ClaimRetry(context.Background(), time.Now().UnixMilli())
+					require.NoError(t, err)
+					require.False(t, won, "stale poll cannot claim the new job on the same channel")
+				}
+				poll()
+				poll()
+				async, exists, err := model.GetByTaskId(user.Id, "public")
+				require.NoError(t, err)
+				require.True(t, exists)
+				assert.Nil(t, async.PrivateData.MidjourneyRetry)
+				if tc.attempts > 0 {
+					state := async.PrivateData.MediaRetry
+					require.NotNil(t, state)
+					assert.Equal(t, deadline, state.DeadlineMS)
+					assert.Equal(t, int(calls[0].Load()+calls[1].Load()), state.Attempts)
+				}
+				var refunds int64
+				require.NoError(t, db.Model(&model.Log{}).Where("user_id = ? AND type = ?", user.Id, model.LogTypeRefund).Count(&refunds).Error)
+				if tc.asyncRefund {
+					wantCharge = 0
+					assert.EqualValues(t, 1, refunds)
+					assert.Equal(t, service.TaskBillingStateRefunded, async.PrivateData.BillingState)
+				} else {
+					assert.Zero(t, refunds)
+					assert.Equal(t, service.TaskBillingStateSettled, async.PrivateData.BillingState)
+					expectedID := fmt.Sprintf("fallback-%d", index)
+					if tc.cycleBack {
+						expectedID = "replacement"
+						wantCalls = 2
+					}
+					assert.Equal(t, expectedID, async.GetUpstreamTaskID())
+					for endpoint, payload := range map[string]string{
+						"change":        `{"taskId":"public","action":"UPSCALE","index":1}`,
+						"simple-change": `{"content":"public u1"}`,
+						"action":        `{"taskId":"public","customId":"MJ::JOB::upsample::1::abc","prompt":"x --hd"}`,
+					} {
+						child, _ := gin.CreateTestContext(httptest.NewRecorder())
+						child.Request = httptest.NewRequest(http.MethodPost, "/mj/submit/"+endpoint, strings.NewReader(payload))
+						child.Request.Header.Set("Content-Type", "application/json")
+						child.Set("id", user.Id)
+						child.Set("token_id", token.Id)
+						child.Set("token_key", token.Key)
+						child.Set("group", "default")
+						child.Set("token_group", "default")
+						wrongChannel := 0
+						if tc.cycleBack {
+							wrongChannel = 1
+						}
+						require.Nil(t, middleware.SetupContextForSelectedChannel(child, &channels[wrongChannel], "mj_upscale"))
+						RelayMidjourney(child)
+						common.CleanupBodyStorage(child)
+					}
+					assert.EqualValues(t, 3, actions.Load())
+				}
+				assert.Equal(t, wantCalls, calls[0].Load())
+				assert.Equal(t, wantSubmits, calls[1].Load())
+				require.NoError(t, db.First(&user, user.Id).Error)
+				require.NoError(t, db.First(&token, token.Id).Error)
+				assert.Equal(t, balance-wantCharge, user.Quota)
+				assert.Equal(t, tokenBalance-wantCharge, token.RemainQuota)
+				assert.Equal(t, wantCharge, user.UsedQuota)
+				assert.Equal(t, wantCharge, token.UsedQuota)
+				require.NoError(t, db.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Find(&logs).Error)
+				assert.Len(t, logs, 1)
+				for i, ch := range channels {
+					var stored model.Channel
+					require.NoError(t, db.First(&stored, ch.Id).Error)
+					if i == 0 {
+						assert.EqualValues(t, wantCharge, stored.UsedQuota)
+					} else {
+						assert.Zero(t, stored.UsedQuota)
+					}
+				}
+			}
 			if tc.wantFallback && tc.wantCharge {
 				require.Len(t, logs, 1)
 				var other struct {
@@ -325,6 +629,7 @@ func TestMidjourneyPollDelayedResults(t *testing.T) {
 		{name: "upstream failure keeps reason", age: 2 * time.Hour, status: "FAILURE", progress: "20%", failReason: "provider rejected task", async: true, wantStatus: "FAILURE", wantProgress: "100%", wantReason: "provider rejected task", wantRefund: true},
 		{name: "failure without reason", age: 2 * time.Hour, status: "FAILURE", wantStatus: "FAILURE", wantProgress: "100%", wantRefund: true},
 		{name: "old unfinished task stays pending", age: 2 * time.Hour, status: "IN_PROGRESS", progress: "80%", wantStatus: "IN_PROGRESS", wantProgress: "80%"},
+		{name: "in progress warning is not terminal", status: "IN_PROGRESS", progress: "40%", failReason: "connection lost", async: true, wantStatus: "IN_PROGRESS", wantProgress: "40%"},
 		{name: "recent task remains pending", age: 30 * time.Minute, status: "IN_PROGRESS", progress: "80%", async: true, wantStatus: "IN_PROGRESS", wantProgress: "80%"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

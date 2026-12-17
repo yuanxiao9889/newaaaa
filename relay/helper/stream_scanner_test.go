@@ -11,10 +11,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -380,6 +382,142 @@ func TestStreamScannerHandler_ClientCancelAbortsUpstreamAndReturns(t *testing.T)
 }
 
 // ---------- Ping tests ----------
+
+func TestStreamScannerHandler_TextIdlePing(t *testing.T) {
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 40
+	settings := operation_setting.GetGeneralSetting()
+	enabled, seconds := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	t.Cleanup(func() {
+		constant.StreamingTimeout = previousTimeout
+		settings.PingIntervalEnabled, settings.PingIntervalSeconds = enabled, seconds
+	})
+
+	for _, tc := range []struct {
+		name                        string
+		format                      types.RelayFormat
+		waited, pingAge, firstDelay time.Duration
+		active, disabled            bool
+	}{
+		{name: "chat keeps first deadline", format: types.RelayFormatOpenAI, waited: 3 * time.Second, firstDelay: 2 * time.Second},
+		{name: "Claude continues from prior ping", format: types.RelayFormatClaude, waited: 12 * time.Second, pingAge: 7 * time.Second, firstDelay: 8 * time.Second},
+		{name: "Responses fast headers", format: types.RelayFormatOpenAIResponses, waited: 2 * time.Second, firstDelay: 3 * time.Second},
+		{name: "Responses late headers", format: types.RelayFormatOpenAIResponses, waited: 20 * time.Second},
+		{name: "only delivered output defers ping", format: types.RelayFormatOpenAI, active: true, firstDelay: 15 * time.Second},
+		{name: "adaptor opts out", format: types.RelayFormatOpenAI, disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/stream", nil)
+				reader, upstream := io.Pipe()
+				defer upstream.Close()
+				resp := &http.Response{Body: reader, Header: http.Header{"X-Codex-Turn-State": {"turn"}, "X-Reasoning-Included": {"true"}}}
+				info := &relaycommon.RelayInfo{
+					RelayFormat: tc.format, IsStream: true, DisablePing: tc.disabled,
+					TextStreamPingInterval: 5 * time.Second, TextStreamIdleInterval: 15 * time.Second,
+					TextStreamStartedAt: time.Now().Add(-tc.waited),
+				}
+				if tc.pingAge > 0 {
+					info.TextStreamLastPing = time.Now().Add(-tc.pingAge)
+				}
+				readDeadline := time.Now().Add(time.Duration(constant.StreamingTimeout) * time.Second)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+						if data != "filtered" {
+							assert.NoError(t, StringData(c, data))
+						}
+					})
+				}()
+				synctest.Wait()
+				// Advance virtual time while every writer and reader is blocked.
+				advance := func(d time.Duration) {
+					<-time.After(d)
+					synctest.Wait()
+				}
+				if tc.active {
+					for range 5 {
+						advance(4 * time.Second)
+						_, err := io.WriteString(upstream, "data: visible\n\n")
+						require.NoError(t, err)
+						synctest.Wait()
+					}
+					assert.Equal(t, strings.Repeat("data: visible\n\n", 5), recorder.Body.String())
+				}
+				if !tc.disabled {
+					if tc.firstDelay > 0 {
+						advance(tc.firstDelay - time.Second)
+						assert.NotContains(t, recorder.Body.String(), ": PING")
+					}
+					if tc.active {
+						_, err := io.WriteString(upstream, "data: filtered\n\n")
+						require.NoError(t, err)
+						synctest.Wait()
+					}
+					if tc.firstDelay > 0 {
+						advance(time.Second)
+					}
+					require.Equal(t, 1, strings.Count(recorder.Body.String(), ": PING"))
+					assert.Equal(t, "turn", recorder.Result().Header.Get("X-Codex-Turn-State"))
+					assert.Equal(t, "true", recorder.Result().Header.Get("X-Reasoning-Included"))
+					advance(14 * time.Second)
+					assert.Equal(t, 1, strings.Count(recorder.Body.String(), ": PING"))
+					advance(time.Second)
+					assert.Equal(t, 2, strings.Count(recorder.Body.String(), ": PING"))
+				}
+				if tc.active {
+					cancel()
+					<-done
+					assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+					assert.Equal(t, 6, info.ReceivedResponseCount)
+				} else {
+					// Downstream heartbeats must not refresh upstream read time.
+					advance(time.Until(readDeadline))
+					select {
+					case <-done:
+					default:
+						t.Fatal("read timeout did not close upstream")
+					}
+					assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+					assert.Zero(t, info.ReceivedResponseCount)
+					if tc.disabled {
+						assert.Empty(t, recorder.Body.String())
+					}
+				}
+				_, err := io.WriteString(upstream, "data: late\n\n")
+				require.ErrorIs(t, err, io.ErrClosedPipe)
+			})
+		})
+	}
+}
+
+type failedPingWriter struct{ *httptest.ResponseRecorder }
+
+func (failedPingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestStreamScannerHandler_TextPingFailureClosesUpstream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, upstream := io.Pipe()
+		defer upstream.Close()
+		c, _ := gin.CreateTestContext(failedPingWriter{httptest.NewRecorder()})
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			IsStream: true, TextStreamPingInterval: 5 * time.Second,
+			TextStreamIdleInterval: 15 * time.Second,
+		}
+		StreamScannerHandler(c, &http.Response{Body: reader}, info, func(string, *StreamResult) {})
+		assert.Equal(t, relaycommon.StreamEndReasonPingFail, info.StreamStatus.EndReason)
+		assert.ErrorIs(t, info.StreamStatus.EndError, io.ErrClosedPipe)
+		_, err := io.WriteString(upstream, "data: abandoned\n\n")
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	})
+}
 
 func TestStreamScannerHandler_PingSentDuringSlowUpstream(t *testing.T) {
 	setting := operation_setting.GetGeneralSetting()

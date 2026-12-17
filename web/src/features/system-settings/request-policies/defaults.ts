@@ -26,6 +26,11 @@ export type RetrySettings = {
   RetryTimeBudgetSeconds: number
   RetryTimeBudgetMaxRetries: number
   RetryTimes: number
+  TextStreamPingEnabled: boolean
+  TextStreamPingSeconds: number
+  TextStreamIdleSeconds: number
+  TextStreamRetrySeconds: number
+  TextStreamMaxRetries: number
   AutomaticRetryStatusCodes: string
 }
 export type HealthSettings = {
@@ -58,6 +63,11 @@ export const defaultRequestPolicySettings: RequestPolicySettings = {
   RetryTimeBudgetSeconds: 60,
   RetryTimeBudgetMaxRetries: 15,
   RetryTimes: 0,
+  TextStreamPingEnabled: true,
+  TextStreamPingSeconds: 5,
+  TextStreamIdleSeconds: 15,
+  TextStreamRetrySeconds: 12,
+  TextStreamMaxRetries: 2,
   AutomaticRetryStatusCodes:
     '100-199,300-399,401-407,409-499,500-503,505-523,525-599',
   ChannelDisableThreshold: '',

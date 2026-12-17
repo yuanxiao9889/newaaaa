@@ -350,6 +350,13 @@ func GetAuditLogs(c *gin.Context) {
 	}
 	filter := model.AuditLogFilter{Username: c.Query("username"), Category: c.Query("category"), TokenRef: c.Query("token_ref"), ExcludeTokenRef: c.Query("exclude_token_ref"), RequestId: c.Query("request_id")}
 	viewerRole := c.GetInt("role")
+	if action := c.Query("action"); action != "" {
+		if action != service.RegistrationAlertAction || filter.Category != model.AuditCategorySystem || c.FullPath() == "/api/audit/self" || viewerRole < common.RoleAdminUser {
+			common.ApiErrorMsg(c, "Invalid audit filters")
+			return
+		}
+		filter.Action = action
+	}
 	if c.FullPath() == "/api/audit/self" {
 		filter.UserId = c.GetInt("id")
 		filter.Username = ""

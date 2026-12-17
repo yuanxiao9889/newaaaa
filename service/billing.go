@@ -72,7 +72,17 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 
 // SettleBilling 执行计费结算。如果 RelayInfo 上有 BillingSession 则通过 session 结算，
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
-func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {
+func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) (settleErr error) {
+	if ctx != nil && ctx.GetBool("agent_receipt") {
+		defer func() {
+			if settleErr == nil {
+				ctx.Set("agent_billing", "settled")
+				ctx.Set("agent_quota", actualQuota)
+			} else {
+				ctx.Set("agent_billing", "review")
+			}
+		}()
+	}
 	if relayInfo.Billing != nil {
 		preConsumed := relayInfo.Billing.GetPreConsumedQuota()
 		delta := actualQuota - preConsumed

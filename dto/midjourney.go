@@ -36,6 +36,7 @@ type MidjourneyResponse struct {
 	LocalErrorCode string `json:"-"`
 	// UpstreamQuotaExhausted marks a fully decoded upstream rejection before task acceptance.
 	UpstreamQuotaExhausted bool `json:"-"`
+	RetryableRejection     bool `json:"-"`
 }
 
 type MidjourneyUploadResponse struct {
@@ -62,6 +63,7 @@ type MidjourneyDto struct {
 	StartTime   int64       `json:"startTime"`
 	FinishTime  int64       `json:"finishTime"`
 	ImageUrl    string      `json:"imageUrl"`
+	ImageUrls   []string    `json:"imageUrls,omitempty"`
 	VideoUrl    string      `json:"videoUrl"`
 	VideoUrls   []ImgUrls   `json:"videoUrls"`
 	Status      string      `json:"status"`
@@ -107,6 +109,8 @@ type ActionButton struct {
 }
 
 type Properties struct {
-	FinalPrompt   string `json:"finalPrompt"`
-	FinalZhPrompt string `json:"finalZhPrompt"`
+	ImageUrls     []string `json:"candidate_urls,omitempty"`
+	PublicID      string   `json:"image_task_id,omitempty"`
+	FinalPrompt   string   `json:"finalPrompt"`
+	FinalZhPrompt string   `json:"finalZhPrompt"`
 }

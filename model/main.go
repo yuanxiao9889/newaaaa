@@ -382,6 +382,7 @@ func migrateDB() error {
 		&TaskRetryBodyChunk{},
 		&TransferPolicyRecord{},
 		&TransferRequest{},
+		&AgentReceipt{},
 		&ReferenceAsset{},
 		&ReferencePreparation{},
 		&ReferenceAdmission{},
